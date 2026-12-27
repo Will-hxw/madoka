@@ -2307,11 +2307,22 @@ def _process_record_segment(
     idx: int,
     max_bytes: int,
     allow_audio: bool,
+    record_mode: str = "dual",
 ) -> Optional[Dict[str, Any]]:
+    mode = (record_mode or "dual").strip().lower()
+    if mode not in ("dual", "native_only", "text_only"):
+        mode = "dual"
+
     audio_item: Optional[Dict[str, Any]] = None
     transcript: Optional[str] = None
 
-    if allow_audio and is_top_level:
+    if mode == "native_only":
+        if allow_audio:
+            audio_item = _fetch_record_audio_sandboxed(sdata, out_dir, idx, max_bytes)
+    elif mode == "text_only":
+        if is_top_level:
+            transcript = _fetch_record_ptt_text(message_id)
+    elif allow_audio and is_top_level:
         with ThreadPoolExecutor(max_workers=2) as pool:
             fut_audio = pool.submit(_fetch_record_audio_sandboxed, sdata, out_dir, idx, max_bytes)
             fut_text = pool.submit(_fetch_record_ptt_text, message_id)
@@ -2352,6 +2363,9 @@ def cmd_download(args: argparse.Namespace) -> None:
     visual_only = bool(getattr(args, "visual_only", False))
     sandbox_files = bool(getattr(args, "sandbox_files", False))
     include_records = bool(getattr(args, "include_records", False))
+    record_mode = str(getattr(args, "record_mode", "dual") or "dual").strip().lower()
+    if record_mode not in ("dual", "native_only", "text_only"):
+        record_mode = "dual"
     delete_raw_video = bool(getattr(args, "delete_raw_video", False))
     max_files = max(0, int(getattr(args, "max_files", 0)))
     max_videos = max(0, int(getattr(args, "max_videos", 0)))
@@ -2410,11 +2424,16 @@ def cmd_download(args: argparse.Namespace) -> None:
                 continue
             sdata = seg.get("data") if isinstance(seg.get("data"), dict) else {}
             if stype == "record":
-                allow_audio = max_audios < 0 or audios_done < max_audios
-                if not allow_audio:
-                    sys.stderr.write(
-                        f"语音条 #{idx} 超出本轮音频上限（最多 {max_audios} 个音频），仅尝试拉取官方转文字\n"
-                    )
+                allow_audio = record_mode != "text_only" and (max_audios < 0 or audios_done < max_audios)
+                if record_mode != "text_only" and not allow_audio:
+                    if record_mode == "native_only":
+                        sys.stderr.write(
+                            f"语音条 #{idx} 超出本轮音频上限（最多 {max_audios} 个音频），已跳过\n"
+                        )
+                    else:
+                        sys.stderr.write(
+                            f"语音条 #{idx} 超出本轮音频上限（最多 {max_audios} 个音频），仅尝试拉取官方转文字\n"
+                        )
                 rec_item = _process_record_segment(
                     sdata,
                     message_id=args.message_id,
@@ -2423,6 +2442,7 @@ def cmd_download(args: argparse.Namespace) -> None:
                     idx=idx,
                     max_bytes=max_doc_bytes,
                     allow_audio=allow_audio,
+                    record_mode=record_mode,
                 )
                 if rec_item is not None:
                     downloaded.append(rec_item)
@@ -3469,6 +3489,12 @@ def build_parser() -> argparse.ArgumentParser:
     pdl.add_argument("--visual-only", action="store_true", help="Only download image and video segments (plus file/record segments when --sandbox-files/--include-records is set)")
     pdl.add_argument("--sandbox-files", action="store_true", help="Download and extract document/file/record segments inside isolated Docker sandbox (deletes raw binary)")
     pdl.add_argument("--include-records", action="store_true", help="Include QQ voice record segments (transcoded sandboxed mp3 + official STT transcript) even in --visual-only mode")
+    pdl.add_argument(
+        "--record-mode",
+        choices=["dual", "native_only", "text_only"],
+        default="dual",
+        help="Voice record mode: dual (sandboxed mp3 + QQ STT), native_only (sandboxed mp3 only, skip QQ STT latency), text_only (QQ STT only)",
+    )
     pdl.add_argument("--delete-raw-video", action="store_true", help="Delete raw video file immediately after frame slicing")
     pdl.add_argument("--max-files", type=int, default=0, help="Max files to download (0 = unlimited)")
     pdl.add_argument("--max-videos", type=int, default=0, help="Max videos to download and slice (0 = unlimited)")

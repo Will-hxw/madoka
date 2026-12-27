@@ -1049,6 +1049,140 @@ class TestQQCli(unittest.TestCase):
         self.assertIsNone(got[0]["path"])
         self.assertEqual(got[0]["transcript"], "兜底转文字成功")
 
+    def test_cmd_download_record_native_only_skips_ptt_text(self):
+        import base64
+        import io
+        import json
+
+        parser = qq.build_parser()
+        out_dir = os.path.join(self.tmpdir.name, "dl-record-native-only")
+        called_endpoints = []
+
+        def fake_api_post(endpoint, payload=None):
+            if endpoint == "/get_msg":
+                return {
+                    "data": {
+                        "message_id": 777012,
+                        "message": [
+                            {"type": "record", "data": {"file": "fast_voice.amr"}},
+                        ],
+                    }
+                }
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        def fake_soft_post(endpoint, payload=None, timeout=15.0):
+            called_endpoints.append(endpoint)
+            if endpoint == "/get_record":
+                return {
+                    "status": "ok",
+                    "retcode": 0,
+                    "data": {"base64": base64.b64encode(b"ID3\x03\x00native-only-mp3").decode("ascii")},
+                }
+            raise AssertionError(f"native_only must not call {endpoint}")
+
+        class FakeVoiceSandbox:
+            @staticmethod
+            def inspect_and_extract(raw_path, dest_dir, file_name, max_bytes=0, delete_raw=True):
+                if delete_raw and os.path.exists(raw_path):
+                    os.unlink(raw_path)
+                audio_p = os.path.join(dest_dir, file_name)
+                with open(audio_p, "wb") as fw:
+                    fw.write(b"ID3\x03\x00native-only-mp3")
+                return {
+                    "ok": True,
+                    "kind": "audio",
+                    "format": "mp3",
+                    "duration_secs": 3.2,
+                    "path": audio_p,
+                    "bytes": 19,
+                    "warnings": [],
+                }
+
+        args = parser.parse_args(
+            [
+                "download",
+                "--out",
+                out_dir,
+                "--visual-only",
+                "--sandbox-files",
+                "--include-records",
+                "--record-mode",
+                "native_only",
+                "--max-audios",
+                "2",
+                "--json",
+                "777012",
+            ]
+        )
+        buf = io.StringIO()
+        err = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), \
+             patch.object(qq, "_api_post_soft", side_effect=fake_soft_post), \
+             patch.object(qq, "_load_doc_sandbox", return_value=FakeVoiceSandbox), \
+             patch("sys.stdout", buf), \
+             patch("sys.stderr", err):
+            qq.cmd_download(args)
+
+        got = json.loads(buf.getvalue())
+        self.assertEqual(called_endpoints, ["/get_record"])
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["type"], "record_audio")
+        self.assertNotIn("transcript", got[0])
+        self.assertTrue(os.path.isfile(got[0]["path"]))
+
+    def test_cmd_download_record_text_only_skips_get_record(self):
+        import io
+        import json
+
+        parser = qq.build_parser()
+        out_dir = os.path.join(self.tmpdir.name, "dl-record-text-only")
+        called_endpoints = []
+
+        def fake_api_post(endpoint, payload=None):
+            if endpoint == "/get_msg":
+                return {
+                    "data": {
+                        "message_id": 777013,
+                        "message": [
+                            {"type": "record", "data": {"file": "text_only.amr"}},
+                        ],
+                    }
+                }
+            raise AssertionError(f"unexpected endpoint: {endpoint}")
+
+        def fake_soft_post(endpoint, payload=None, timeout=15.0):
+            called_endpoints.append(endpoint)
+            if endpoint == "/fetch_ptt_text":
+                return {"status": "ok", "retcode": 0, "data": {"text": "只要转文字"}}
+            raise AssertionError(f"text_only must not call {endpoint}")
+
+        args = parser.parse_args(
+            [
+                "download",
+                "--out",
+                out_dir,
+                "--visual-only",
+                "--include-records",
+                "--record-mode",
+                "text_only",
+                "--json",
+                "777013",
+            ]
+        )
+        buf = io.StringIO()
+        err = io.StringIO()
+        with patch.object(qq, "api_post", side_effect=fake_api_post), \
+             patch.object(qq, "_api_post_soft", side_effect=fake_soft_post), \
+             patch("sys.stdout", buf), \
+             patch("sys.stderr", err):
+            qq.cmd_download(args)
+
+        got = json.loads(buf.getvalue())
+        self.assertEqual(called_endpoints, ["/fetch_ptt_text"])
+        self.assertEqual(len(got), 1)
+        self.assertEqual(got[0]["type"], "record_text")
+        self.assertEqual(got[0]["transcript"], "只要转文字")
+
     def test_cmd_download_record_keeps_audio_when_ptt_text_fails(self):
         import base64
         import io

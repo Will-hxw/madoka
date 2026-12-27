@@ -28,6 +28,7 @@ state_dir = "~/.local/state/madoka"
 # scripts_dir = "./scripts"            # Auto-detected from project root if omitted
 # stickers_dir = "~/.madoka/stickers"  # Defaults to <madoka_home>/stickers
 # life_dir = "~/.madoka/life"          # Defaults to <madoka_home>/life
+# peers_dir = "~/.madoka/peers"        # Defaults to <madoka_home>/peers (per-user / per-group hot-reloaded TOML profiles)
 
 soul_path = "~/.madoka/SOUL.md"
 soul_light_path = "~/.madoka/SOUL_LIGHT.md"
@@ -142,6 +143,27 @@ banter_groups = []
 # keep normal plain bubbles.
 [group_forward_thresholds]
 # "100000001" = 100
+
+# ---------------------------------------------------------------------------
+# 7.5 Per-User / Per-Group Standalone Profiles (`peers_dir`, hot-reloaded)
+# ---------------------------------------------------------------------------
+# Keep `madoka.toml` clean by placing per-peer overrides in individual TOML files
+# under `peers_dir` (default: `~/.madoka/peers/`):
+#   - Private QQ chat: `~/.madoka/peers/private_<qq_id>.toml`
+#   - QQ group chat:   `~/.madoka/peers/group_<group_id>.toml`
+#
+# Supported keys inside each peer TOML (all optional, hot-reloaded on every turn):
+#   model = "gemini-helium-low"        # Pin model for this user/group (unless manually switched via /a model)
+#   voice_mode = "native_only"         # "dual" (default) | "native_only" (skip QQ STT wait) | "text_only"
+#   system_prompt = """..."""          # Extra persona/instruction block injected for this chat
+#   system_prompt_path = "elder.md"    # Optional external prompt file (absolute, `~/...`, or relative to peers_dir)
+#   short_bubble = true                # Override short-bubble reply splitting for this user/group
+#   banter = false                     # Override group banter mode (group_<id>.toml)
+#   group_context_limit = 20           # Override group context history limit (group_<id>.toml)
+#   group_forward_threshold = 180      # Override group long-reply auto-fold threshold (group_<id>.toml)
+#   debounce_text_ms = 1200            # Override text message debounce wait (ms)
+#   debounce_media_ms = 1500           # Override media/voice message debounce wait (ms)
+#   debounce_max_ms = 4000             # Override burst aggregation max cap (ms)
 
 # ---------------------------------------------------------------------------
 # 8. Read-Only Group Repository Inspection (reposcope)

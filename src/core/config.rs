@@ -648,6 +648,8 @@ pub struct FileConfig {
     pub stickers_dir: Option<String>,
     #[serde(default)]
     pub life_dir: Option<String>,
+    #[serde(default)]
+    pub peers_dir: Option<String>,
     #[serde(default = "default_agy_bin")]
     pub agy_bin: String,
     #[serde(default = "default_owner_cwd")]
@@ -908,6 +910,7 @@ impl Default for FileConfig {
             scripts_dir: None,
             stickers_dir: None,
             life_dir: None,
+            peers_dir: None,
             agy_bin: default_agy_bin(),
             owner_cwd: default_owner_cwd(),
             guest_cwd: default_guest_cwd(),
@@ -1216,6 +1219,146 @@ fn load_dynamic_policy_cached(path: &Path) -> Option<Arc<DynamicRuntimePolicy>> 
     Some(policy)
 }
 
+#[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PeerVoiceMode {
+    #[default]
+    Dual,
+    NativeOnly,
+    TextOnly,
+}
+
+impl PeerVoiceMode {
+    pub fn as_cli_arg(self) -> &'static str {
+        match self {
+            PeerVoiceMode::Dual => "dual",
+            PeerVoiceMode::NativeOnly => "native_only",
+            PeerVoiceMode::TextOnly => "text_only",
+        }
+    }
+}
+
+/// Optional per-user (`private_<qq>.toml`) or per-group (`group_<group_id>.toml`)
+/// configuration stored in `peers_dir` (default: `~/.madoka/peers/`) and hot-reloaded
+/// on every turn without restarting the bot.
+#[derive(Debug, Clone, Deserialize, Default, PartialEq, Eq)]
+pub struct PeerProfile {
+    #[serde(default)]
+    pub model: Option<String>,
+    #[serde(default)]
+    pub voice_mode: Option<PeerVoiceMode>,
+    #[serde(default)]
+    pub system_prompt: Option<String>,
+    #[serde(default)]
+    pub system_prompt_path: Option<String>,
+    #[serde(default)]
+    pub short_bubble: Option<bool>,
+    #[serde(default)]
+    pub banter: Option<bool>,
+    #[serde(default)]
+    pub group_context_limit: Option<usize>,
+    #[serde(default)]
+    pub group_forward_threshold: Option<usize>,
+    #[serde(default)]
+    pub debounce_text_ms: Option<u64>,
+    #[serde(default)]
+    pub debounce_media_ms: Option<u64>,
+    #[serde(default)]
+    pub debounce_max_ms: Option<u64>,
+}
+
+impl PeerProfile {
+    pub fn trimmed_model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct CachedPeerProfile {
+    stamp: ConfigFileStamp,
+    profile: Arc<PeerProfile>,
+}
+
+fn peer_profile_cache() -> &'static Mutex<HashMap<PathBuf, CachedPeerProfile>> {
+    static CACHE: OnceLock<Mutex<HashMap<PathBuf, CachedPeerProfile>>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn load_peer_profile_cached(path: &Path) -> Option<Arc<PeerProfile>> {
+    let Some(stamp) = ConfigFileStamp::from_path(path) else {
+        let mut cache = peer_profile_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.remove(path);
+        return None;
+    };
+
+    let previous = {
+        let cache = peer_profile_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(entry) = cache.get(path) {
+            if entry.stamp == stamp {
+                return Some(Arc::clone(&entry.profile));
+            }
+            Some(Arc::clone(&entry.profile))
+        } else {
+            None
+        }
+    };
+
+    let content = match fs::read_to_string(path) {
+        Ok(c) => c,
+        Err(err) => {
+            eprintln!(
+                "[config] peer profile read failed for {}, keeping previous profile: {err}",
+                path.display()
+            );
+            return previous;
+        }
+    };
+    let parsed = match toml::from_str::<PeerProfile>(&content) {
+        Ok(profile) => Arc::new(profile),
+        Err(err) => {
+            eprintln!(
+                "[config] peer profile parse failed for {}, keeping previous profile: {err}",
+                path.display()
+            );
+            return previous;
+        }
+    };
+
+    eprintln!(
+        "[config] loaded peer profile {} (model={:?}, voice_mode={:?}, has_prompt={})",
+        path.display(),
+        parsed.trimmed_model(),
+        parsed.voice_mode,
+        parsed
+            .system_prompt
+            .as_deref()
+            .is_some_and(|s| !s.trim().is_empty())
+            || parsed
+                .system_prompt_path
+                .as_deref()
+                .is_some_and(|s| !s.trim().is_empty()),
+    );
+
+    let mut cache = peer_profile_cache()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner());
+    cache.insert(
+        path.to_path_buf(),
+        CachedPeerProfile {
+            stamp,
+            profile: Arc::clone(&parsed),
+        },
+    );
+    Some(parsed)
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct AppConfig {
@@ -1228,6 +1371,7 @@ pub struct AppConfig {
     pub scripts_dir: PathBuf,
     pub stickers_dir: PathBuf,
     pub life_dir: PathBuf,
+    pub peers_dir: PathBuf,
     pub agy_bin: PathBuf,
     pub owner_cwd: PathBuf,
     pub guest_cwd: PathBuf,
@@ -1423,6 +1567,12 @@ impl AppConfig {
             .or_else(|| file_cfg.life_dir.filter(|s| !s.trim().is_empty()))
             .map(|s| expand_tilde(&s))
             .unwrap_or_else(|| madoka_home.join("life"));
+        let peers_dir = env::var("MADOKA_PEERS_DIR")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| file_cfg.peers_dir.filter(|s| !s.trim().is_empty()))
+            .map(|s| expand_tilde(&s))
+            .unwrap_or_else(|| madoka_home.join("peers"));
 
         let mut owner_qq: HashSet<i64> = file_cfg.owner_qq.into_iter().collect();
         if let Ok(raw) = env::var("MADOKA_OWNER_QQ").or_else(|_| env::var("AGY_OWNER_QQ")) {
@@ -1770,6 +1920,7 @@ impl AppConfig {
             scripts_dir,
             stickers_dir,
             life_dir,
+            peers_dir,
             agy_bin,
             owner_cwd,
             guest_cwd,
@@ -2010,14 +2161,139 @@ impl AppConfig {
             .and_then(load_dynamic_policy_cached)
     }
 
+    pub fn peer_profile_path(
+        &self,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+    ) -> Option<PathBuf> {
+        if is_group {
+            let gid = group_id.filter(|&id| id > 0)?;
+            Some(self.peers_dir.join(format!("group_{gid}.toml")))
+        } else if user_id > 0 {
+            Some(self.peers_dir.join(format!("private_{user_id}.toml")))
+        } else {
+            None
+        }
+    }
+
+    pub fn peer_profile(
+        &self,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+    ) -> Option<Arc<PeerProfile>> {
+        let path = self.peer_profile_path(is_group, group_id, user_id)?;
+        load_peer_profile_cached(&path)
+    }
+
+    pub fn peer_model(
+        &self,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+    ) -> Option<String> {
+        self.peer_profile(is_group, group_id, user_id)
+            .and_then(|p| p.trimmed_model().map(str::to_owned))
+    }
+
+    pub fn peer_voice_mode(
+        &self,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+    ) -> PeerVoiceMode {
+        self.peer_profile(is_group, group_id, user_id)
+            .and_then(|p| p.voice_mode)
+            .unwrap_or(PeerVoiceMode::Dual)
+    }
+
+    pub fn peer_system_prompt(
+        &self,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+    ) -> Option<String> {
+        let profile = self.peer_profile(is_group, group_id, user_id)?;
+        let mut parts: Vec<String> = Vec::new();
+        if let Some(raw_path) = profile
+            .system_prompt_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let expanded = expand_tilde(raw_path);
+            let resolved = if expanded.is_absolute() {
+                expanded
+            } else {
+                self.peers_dir.join(expanded)
+            };
+            match fs::read_to_string(&resolved) {
+                Ok(text) => {
+                    let trimmed = text.trim();
+                    if !trimmed.is_empty() {
+                        parts.push(trimmed.to_string());
+                    }
+                }
+                Err(err) => {
+                    eprintln!(
+                        "[config] failed to read peer system_prompt_path {}: {err}",
+                        resolved.display()
+                    );
+                }
+            }
+        }
+        if let Some(inline) = profile
+            .system_prompt
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            parts.push(inline.to_string());
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(parts.join("\n\n"))
+        }
+    }
+
     pub fn prefers_short_bubbles(&self, user_id: i64) -> bool {
+        if let Some(flag) = self
+            .peer_profile(false, None, user_id)
+            .and_then(|p| p.short_bubble)
+        {
+            return flag;
+        }
         if let Some(policy) = self.hot_dynamic_policy() {
             return policy.short_bubble_qq.contains(&user_id);
         }
         self.short_bubble_qq.contains(&user_id)
     }
 
+    pub fn prefers_short_bubbles_in_chat(
+        &self,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+    ) -> bool {
+        if is_group
+            && let Some(flag) = self
+                .peer_profile(true, group_id, user_id)
+                .and_then(|p| p.short_bubble)
+        {
+            return flag;
+        }
+        self.prefers_short_bubbles(user_id)
+    }
+
     pub fn allows_banter_in_group(&self, group_id: i64) -> bool {
+        if let Some(flag) = self
+            .peer_profile(true, Some(group_id), 0)
+            .and_then(|p| p.banter)
+        {
+            return flag;
+        }
         if let Some(policy) = self.hot_dynamic_policy() {
             return policy.banter_groups.contains(&group_id);
         }
@@ -2053,6 +2329,12 @@ impl AppConfig {
     }
 
     pub fn group_context_limit(&self, group_id: i64) -> Option<usize> {
+        if let Some(limit) = self
+            .peer_profile(true, Some(group_id), 0)
+            .and_then(|p| p.group_context_limit)
+        {
+            return (limit > 0).then_some(limit);
+        }
         if let Some(policy) = self.hot_dynamic_policy() {
             if let Some(&limit) = policy.group_context_limits.get(&group_id) {
                 return (limit > 0).then_some(limit);
@@ -2081,6 +2363,12 @@ impl AppConfig {
     }
 
     pub fn group_forward_threshold(&self, group_id: i64) -> Option<usize> {
+        if let Some(threshold) = self
+            .peer_profile(true, Some(group_id), 0)
+            .and_then(|p| p.group_forward_threshold)
+        {
+            return (threshold > 0).then_some(threshold);
+        }
         if let Some(policy) = self.hot_dynamic_policy() {
             return policy
                 .group_forward_thresholds
@@ -2196,6 +2484,7 @@ pub(crate) fn test_app_config() -> AppConfig {
         scripts_dir,
         stickers_dir: madoka_home.join("stickers"),
         life_dir: madoka_home.join("life"),
+        peers_dir: madoka_home.join("peers"),
         agy_bin: PathBuf::from("/usr/local/bin/agy"),
         owner_cwd: PathBuf::from("/tmp/workspace"),
         guest_cwd: PathBuf::from("/tmp/workspace/empty_cwd"),
@@ -2558,5 +2847,98 @@ action = "approve"
         let p = expand_tilde("~/.madoka/SOUL.md");
         assert!(p.ends_with(".madoka/SOUL.md"));
         assert!(!p.to_string_lossy().starts_with('~'));
+    }
+
+    #[test]
+    fn peer_profiles_hot_reload_and_override_defaults() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "madoka-peer-profile-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = test_app_config();
+        cfg.peers_dir = dir.clone();
+
+        // Missing profile falls back to defaults.
+        assert!(cfg.peer_profile(false, None, 100001).is_none());
+        assert_eq!(cfg.peer_voice_mode(false, None, 100001), PeerVoiceMode::Dual);
+        assert!(cfg.peer_model(false, None, 100001).is_none());
+        assert!(cfg.peer_system_prompt(false, None, 100001).is_none());
+
+        // Write a private peer profile + relative external prompt file.
+        let prompt_file = dir.join("elder_prompt.md");
+        fs::write(&prompt_file, "语气温和耐心，尽量用短句表达。").unwrap();
+        let priv_path = dir.join("private_100001.toml");
+        fs::write(
+            &priv_path,
+            r#"
+model = "gemini-helium-low"
+voice_mode = "native_only"
+system_prompt_path = "elder_prompt.md"
+system_prompt = "不需要解释技术细节。"
+short_bubble = true
+debounce_media_ms = 1200
+"#,
+        )
+        .unwrap();
+
+        assert_eq!(
+            cfg.peer_model(false, None, 100001).as_deref(),
+            Some("gemini-helium-low")
+        );
+        assert_eq!(
+            cfg.peer_voice_mode(false, None, 100001),
+            PeerVoiceMode::NativeOnly
+        );
+        assert!(cfg.prefers_short_bubbles(100001));
+        let prompt = cfg.peer_system_prompt(false, None, 100001).unwrap();
+        assert!(prompt.contains("语气温和耐心"));
+        assert!(prompt.contains("不需要解释技术细节"));
+        assert_eq!(
+            cfg.peer_profile(false, None, 100001)
+                .unwrap()
+                .debounce_media_ms,
+            Some(1200)
+        );
+
+        // Group profile overrides banter / context limit / forward threshold.
+        let grp_path = dir.join("group_200001.toml");
+        fs::write(
+            &grp_path,
+            r#"
+model = "gemini-2.5-flash"
+banter = true
+group_context_limit = 30
+group_forward_threshold = 220
+"#,
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.peer_model(true, Some(200001), 100001).as_deref(),
+            Some("gemini-2.5-flash")
+        );
+        assert!(cfg.allows_banter_in_group(200001));
+        assert_eq!(cfg.group_context_limit(200001), Some(30));
+        assert_eq!(cfg.group_forward_threshold(200001), Some(220));
+
+        // Corrupted edit keeps the previous cached profile safely.
+        fs::write(&priv_path, "model = [invalid toml").unwrap();
+        assert_eq!(
+            cfg.peer_model(false, None, 100001).as_deref(),
+            Some("gemini-helium-low")
+        );
+
+        // Removing the file clears the cache and reverts to defaults.
+        fs::remove_file(&priv_path).unwrap();
+        assert!(cfg.peer_profile(false, None, 100001).is_none());
+        assert_eq!(cfg.peer_voice_mode(false, None, 100001), PeerVoiceMode::Dual);
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

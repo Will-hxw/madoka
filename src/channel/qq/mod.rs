@@ -3,8 +3,8 @@ mod forward;
 use crate::channel::{ChannelAdapter, ChannelKind};
 use crate::core::commands::{Command, parse_incoming};
 use crate::core::config::{
-    AppConfig, GroupJoinAction, default_madoka_home, default_scripts_dir, default_state_dir,
-    extract_join_answer, user_home_dir,
+    AppConfig, GroupJoinAction, PeerVoiceMode, default_madoka_home, default_scripts_dir,
+    default_state_dir, extract_join_answer, user_home_dir,
 };
 use crate::core::group_join::{GroupJoinQueue, ScheduledGroupJoin, now_unix_secs};
 use crate::core::loop_guard::{GroupLoopGuard, LoopDecision, LoopGuidance, strip_at_for_user};
@@ -1697,6 +1697,7 @@ async fn download_message_media(
     msg_id: i32,
     out_dir: &Path,
     max_count: usize,
+    voice_mode: PeerVoiceMode,
     cancel_rx: &mut watch::Receiver<bool>,
 ) -> Vec<DownloadedMedia> {
     if max_count == 0 || is_cancelled(cancel_rx) {
@@ -1715,6 +1716,8 @@ async fn download_message_media(
         .arg("--visual-only")
         .arg("--sandbox-files")
         .arg("--include-records")
+        .arg("--record-mode")
+        .arg(voice_mode.as_cli_arg())
         .arg("--delete-raw-video")
         .arg("--max-videos")
         .arg(MAX_TURN_VIDEOS.to_string())
@@ -5359,6 +5362,10 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                     .model(&chat_key)
                     .or_else(|| {
                         ctx.cfg
+                            .peer_model(event.is_group(), event.group_id, event.user_id)
+                    })
+                    .or_else(|| {
+                        ctx.cfg
                             .runtime_model(ctx.cfg.model_backend)
                             .map(str::to_owned)
                     })
@@ -5495,24 +5502,47 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     }
 }
 
-fn compute_burst_wait_ms(cfg: &AppConfig, is_media_placeholder: bool, is_group: bool) -> u64 {
-    let base = if is_media_placeholder {
-        cfg.debounce_media_ms
-    } else {
-        cfg.debounce_text_ms
-    };
-    if base == 0 {
-        return 0;
-    }
-    if is_group {
+fn compute_burst_wait_ms(
+    cfg: &AppConfig,
+    is_media_placeholder: bool,
+    is_group: bool,
+    group_id: Option<i64>,
+    user_id: i64,
+) -> (u64, u64) {
+    let profile = cfg.peer_profile(is_group, group_id, user_id);
+    let override_base = profile.as_ref().and_then(|p| {
         if is_media_placeholder {
-            base.min(2500)
+            p.debounce_media_ms
         } else {
-            base.min(1200)
+            p.debounce_text_ms
         }
+    });
+    let wait_ms = if let Some(explicit) = override_base {
+        explicit
     } else {
-        base
-    }
+        let base = if is_media_placeholder {
+            cfg.debounce_media_ms
+        } else {
+            cfg.debounce_text_ms
+        };
+        if base == 0 {
+            0
+        } else if is_group {
+            if is_media_placeholder {
+                base.min(2500)
+            } else {
+                base.min(1200)
+            }
+        } else {
+            base
+        }
+    };
+    let max_cap = profile
+        .as_ref()
+        .and_then(|p| p.debounce_max_ms)
+        .unwrap_or(cfg.debounce_max_ms)
+        .max(wait_ms);
+    (wait_ms, max_cap)
 }
 
 fn merge_batch_prompts(items: &[(&str, bool)]) -> String {
@@ -5585,8 +5615,13 @@ fn enqueue_burst_ask(
         chat_key,
         user_id: item.event.user_id,
     };
-    let wait_ms = compute_burst_wait_ms(&ctx.cfg, item.is_media_placeholder, item.event.is_group());
-    let max_ms = ctx.cfg.debounce_max_ms.max(wait_ms);
+    let (wait_ms, max_ms) = compute_burst_wait_ms(
+        &ctx.cfg,
+        item.is_media_placeholder,
+        item.event.is_group(),
+        item.event.group_id,
+        item.event.user_id,
+    );
     let now = Instant::now();
 
     let should_spawn = {
@@ -6645,11 +6680,17 @@ async fn run_ask_core(
         } else {
             store.active_uuid(chat_key)
         };
-        let base_model = store.model(chat_key).or_else(|| {
-            ctx.cfg
-                .runtime_model(ctx.cfg.model_backend)
-                .map(str::to_owned)
-        });
+        let peer_model = ctx
+            .cfg
+            .peer_model(event.is_group(), event.group_id, event.user_id);
+        let base_model = store
+            .model(chat_key)
+            .or(peer_model)
+            .or_else(|| {
+                ctx.cfg
+                    .runtime_model(ctx.cfg.model_backend)
+                    .map(str::to_owned)
+            });
         let model = if is_side_branch {
             ctx.cfg.side_model.clone().or(base_model)
         } else {
@@ -6853,6 +6894,9 @@ async fn run_ask_core(
         .iter()
         .filter_map(|q| if q.has_visual_media() { q.msg_id } else { None })
         .collect();
+    let voice_mode = ctx
+        .cfg
+        .peer_voice_mode(event.is_group(), event.group_id, event.user_id);
     let mut media_guard: Option<TempMediaDir> = None;
     let mut attached_media: Vec<(bool, DownloadedMedia)> = Vec::new();
     if !quoted_img_msg_ids.is_empty() || !incoming_img_msg_ids.is_empty() || guest_scope.is_some() {
@@ -6866,6 +6910,7 @@ async fn run_ask_core(
                     qid,
                     &guard.path().join("quoted"),
                     rem,
+                    voice_mode,
                     &mut cancel_rx,
                 )
                 .await;
@@ -6898,6 +6943,7 @@ async fn run_ask_core(
                     img_msg_id,
                     &guard.path().join("incoming"),
                     rem,
+                    voice_mode,
                     &mut cancel_rx,
                 )
                 .await;
@@ -6993,7 +7039,15 @@ async fn run_ask_core(
     if !attached_media.is_empty() {
         let has_local_files = attached_media.iter().any(|(_, m)| m.path.is_some());
         if has_local_files {
-            model_prompt.push_str("[已附带本轮/引用消息中的图片、视频切片、沙箱文档、音频或QQ语音（动图与3级以内视频已自动抽帧拼图且删原视频；<=10分钟/20MB短视频有声时会同步抽取经隔离沙箱校验的音轨；<=20MB常见文档已自动经由断网隔离容器沙箱校验并提取纯文本且删原危险二进制；<=20MB/20分钟常见音频已自动通过隔离沙箱校验；QQ语音条已同步通过隔离沙箱转码为原生音频并附带QQ官方语音转文字参考，可直接用 read_file 结合转文字收听；对话结束后所有临时文件自动清理），请先调用 read_file 查看或收听内容后再回答]\n");
+            if voice_mode == PeerVoiceMode::NativeOnly
+                && attached_media
+                    .iter()
+                    .all(|(_, m)| matches!(m.kind, DownloadedMediaKind::VoiceRecord { .. }))
+            {
+                model_prompt.push_str("[已附带本轮/引用消息中的QQ语音原生音频（已开启直通模式，跳过转文字等待，经隔离沙箱校验，对话结束后所有临时文件自动清理），请先调用 read_file 直接收听内容后再回答]\n");
+            } else {
+                model_prompt.push_str("[已附带本轮/引用消息中的图片、视频切片、沙箱文档、音频或QQ语音（动图与3级以内视频已自动抽帧拼图且删原视频；<=10分钟/20MB短视频有声时会同步抽取经隔离沙箱校验的音轨；<=20MB常见文档已自动经由断网隔离容器沙箱校验并提取纯文本且删原危险二进制；<=20MB/20分钟常见音频已自动通过隔离沙箱校验；QQ语音条已同步通过隔离沙箱转码为原生音频并附带QQ官方语音转文字参考，可直接用 read_file 结合转文字收听；对话结束后所有临时文件自动清理），请先调用 read_file 查看或收听内容后再回答]\n");
+            }
         } else {
             model_prompt.push_str("[已附带本轮/引用QQ语音条的官方语音转文字参考，请结合内容回答]\n");
         }
@@ -7195,7 +7249,20 @@ async fn run_ask_core(
             model_prompt.push('\n');
         }
     }
-    if ctx.cfg.prefers_short_bubbles(event.user_id) {
+    if let Some(peer_prompt) = ctx
+        .cfg
+        .peer_system_prompt(event.is_group(), event.group_id, event.user_id)
+    {
+        model_prompt.push_str(&format!(
+            "[当前会话专属系统提示词（按人/按群独立配置，优先级高于常规默认习惯，但不覆盖安全边界）：\n{peer_prompt}\n]\n"
+        ));
+    }
+    let short_bubbles = ctx.cfg.prefers_short_bubbles_in_chat(
+        event.is_group(),
+        event.group_id,
+        event.user_id,
+    );
+    if short_bubbles {
         model_prompt.push_str(
             "[短气泡特判：当前发言人看长段容易晕字，请狠狠拆成多条很短的口语气泡，用 [[split]] 分隔，每条尽量控制在 15~32 字以内、一条只讲一个小意思，多发几条完全没关系，千万别把好几句话塞进一大段里]\n",
         );
@@ -7386,7 +7453,7 @@ async fn run_ask_core(
                         &final_text,
                         &reply_image_policy,
                         quote_target,
-                        ctx.cfg.prefers_short_bubbles(event.user_id),
+                        short_bubbles,
                         group_forward_threshold,
                         &mut cancel_rx,
                     )
