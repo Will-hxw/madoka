@@ -1323,7 +1323,7 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
             let model = ctx
                 .cfg
                 .effective_chat_model(
-                    state.model(&chat_key),
+                    "tg",
                     is_group,
                     is_group.then_some(msg.chat.id),
                     sender.id,
@@ -1383,18 +1383,16 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
                     .await;
                 return;
             }
-            let cur_model = {
-                let state = ctx.state.lock().await;
-                ctx.cfg
-                    .effective_chat_model(
-                        state.model(&chat_key),
-                        is_group,
-                        is_group.then_some(msg.chat.id),
-                        sender.id,
-                        full_access,
-                    )
-                    .unwrap_or_else(|| "default".to_string())
-            };
+            let cur_model = ctx
+                .cfg
+                .effective_chat_model(
+                    "tg",
+                    is_group,
+                    is_group.then_some(msg.chat.id),
+                    sender.id,
+                    full_access,
+                )
+                .unwrap_or_else(|| "default".to_string());
             let (_tx, rx) = watch::channel(false);
             let res = ctx.runner.list_models(rx).await;
             let text = match res {
@@ -1417,28 +1415,38 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
                 trimmed.to_ascii_lowercase().as_str(),
                 "default" | "reset" | "auto" | "none" | "clear"
             );
-            let mut state = ctx.state.lock().await;
-            let res = if is_reset {
-                state.clear_model(&chat_key)
-            } else {
-                state.set_model(&chat_key, trimmed.to_string())
-            };
-            drop(state);
+            let res = ctx.cfg.set_peer_model(
+                "tg",
+                is_group,
+                is_group.then_some(msg.chat.id),
+                sender.id,
+                if is_reset { None } else { Some(trimmed) },
+            );
+            {
+                let mut state = ctx.state.lock().await;
+                let _ = state.clear_model(&chat_key);
+            }
             let text = match res {
-                Ok(()) if is_reset => {
+                Ok(_) if is_reset => {
                     let eff = ctx
                         .cfg
                         .effective_chat_model(
-                            None,
+                            "tg",
                             is_group,
                             is_group.then_some(msg.chat.id),
                             sender.id,
                             full_access,
                         )
                         .unwrap_or_else(|| "default".to_string());
-                    format!("已恢复当前会话为默认模型设置（当前生效：{eff}）")
+                    format!("已清除当前会话的独立模型配置，恢复默认生效：{eff}")
                 }
-                Ok(()) => format!("当前会话模型已切换为：{trimmed}"),
+                Ok(path) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("peer.toml");
+                    format!("已将当前会话模型写入配置 {fname} 并切换为：{trimmed}")
+                }
                 Err(e) => format!("切换模型失败：{e}"),
             };
             let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
@@ -1660,7 +1668,7 @@ async fn run_agent_turn(
             state.active_uuid(chat_key)
         };
         let model = ctx.cfg.effective_chat_model(
-            state.model(chat_key),
+            "tg",
             is_group,
             is_group.then_some(msg.chat.id),
             sender.id,
@@ -2259,7 +2267,7 @@ async fn handle_tg_wakeup_event(
         let uuid = state.active_uuid(&ev.chat_key);
         let is_grp_wakeup = ev.chat_id < 0 || is_shared_group_key(&ev.chat_key);
         let model = ctx.cfg.effective_chat_model(
-            state.model(&ev.chat_key),
+            "tg",
             is_grp_wakeup,
             is_grp_wakeup.then_some(ev.chat_id),
             ev.chat_id,

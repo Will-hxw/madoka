@@ -5368,18 +5368,16 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 }
                 return;
             }
-            let cur_model = {
-                let store = ctx.state.lock().await;
-                ctx.cfg
-                    .effective_chat_model(
-                        store.model(&chat_key),
-                        event.is_group(),
-                        event.group_id,
-                        event.user_id,
-                        has_full_access,
-                    )
-                    .unwrap_or_else(|| "默认".to_string())
-            };
+            let cur_model = ctx
+                .cfg
+                .effective_chat_model(
+                    "qq",
+                    event.is_group(),
+                    event.group_id,
+                    event.user_id,
+                    has_full_access,
+                )
+                .unwrap_or_else(|| "默认".to_string());
             match ctx.runner.list_models(cancel_rx.clone()).await {
                 Ok(models) => {
                     if !is_cancelled(&cancel_rx) {
@@ -5411,32 +5409,47 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 trimmed.to_ascii_lowercase().as_str(),
                 "default" | "reset" | "auto" | "none" | "clear"
             );
-            let res = {
+            let res = ctx.cfg.set_peer_model(
+                "qq",
+                event.is_group(),
+                event.group_id,
+                event.user_id,
+                if is_reset { None } else { Some(trimmed) },
+            );
+            {
                 let mut store = ctx.state.lock().await;
-                if is_reset {
-                    store.clear_model(&chat_key)
-                } else {
-                    store.set_model(&chat_key, trimmed.to_string())
-                }
-            };
+                let _ = store.clear_model(&chat_key);
+            }
             if is_cancelled(&cancel_rx) {
                 return;
             }
             match res {
-                Ok(()) if is_reset => {
+                Ok(_) if is_reset => {
                     let eff = ctx
                         .cfg
                         .effective_chat_model(
-                            None,
+                            "qq",
                             event.is_group(),
                             event.group_id,
                             event.user_id,
                             has_full_access,
                         )
                         .unwrap_or_else(|| "默认".to_string());
-                    send_reply(&event, &format!("已恢复当前聊天为默认模型设置（当前生效: {eff}）"));
+                    send_reply(
+                        &event,
+                        &format!("已清除当前聊天的独立模型配置，恢复默认生效: {eff}"),
+                    );
                 }
-                Ok(()) => send_reply(&event, &format!("已将当前聊天模型切换为: {trimmed}")),
+                Ok(path) => {
+                    let fname = path
+                        .file_name()
+                        .and_then(|s| s.to_str())
+                        .unwrap_or("peer.toml");
+                    send_reply(
+                        &event,
+                        &format!("已将当前聊天模型写入配置 {fname} 并切换为: {trimmed}"),
+                    );
+                }
                 Err(e) => send_reply(&event, &format!("切换模型失败: {e}")),
             }
         }
@@ -6718,7 +6731,7 @@ async fn run_ask_core(
             store.active_uuid(chat_key)
         };
         let base_model = ctx.cfg.effective_chat_model(
-            store.model(chat_key),
+            "qq",
             event.is_group(),
             event.group_id,
             event.user_id,
@@ -7753,7 +7766,7 @@ async fn handle_wakeup_event(
         let uuid = store.active_uuid(&ev.chat_key);
         let is_grp_wakeup = ev.group_id.is_some() || is_shared_group_key(&ev.chat_key);
         let model = ctx.cfg.effective_chat_model(
-            store.model(&ev.chat_key),
+            "qq",
             is_grp_wakeup,
             ev.group_id,
             ev.target_qq.unwrap_or(0),

@@ -2208,11 +2208,26 @@ impl AppConfig {
         group_id: Option<i64>,
         user_id: i64,
     ) -> Option<PathBuf> {
+        self.channel_peer_profile_path("qq", is_group, group_id, user_id)
+    }
+
+    pub fn channel_peer_profile_path(
+        &self,
+        channel: &str,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+    ) -> Option<PathBuf> {
+        let prefix = if channel == "qq" || channel.is_empty() {
+            ""
+        } else {
+            "tg_"
+        };
         if is_group {
-            let gid = group_id.filter(|&id| id > 0)?;
-            Some(self.peers_dir.join(format!("group_{gid}.toml")))
+            let gid = group_id.filter(|&id| id != 0)?;
+            Some(self.peers_dir.join(format!("{prefix}group_{gid}.toml")))
         } else if user_id > 0 {
-            Some(self.peers_dir.join(format!("private_{user_id}.toml")))
+            Some(self.peers_dir.join(format!("{prefix}private_{user_id}.toml")))
         } else {
             None
         }
@@ -2224,7 +2239,17 @@ impl AppConfig {
         group_id: Option<i64>,
         user_id: i64,
     ) -> Option<Arc<PeerProfile>> {
-        let path = self.peer_profile_path(is_group, group_id, user_id)?;
+        self.channel_peer_profile("qq", is_group, group_id, user_id)
+    }
+
+    pub fn channel_peer_profile(
+        &self,
+        channel: &str,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+    ) -> Option<Arc<PeerProfile>> {
+        let path = self.channel_peer_profile_path(channel, is_group, group_id, user_id)?;
         load_peer_profile_cached(&path)
     }
 
@@ -2234,8 +2259,76 @@ impl AppConfig {
         group_id: Option<i64>,
         user_id: i64,
     ) -> Option<String> {
-        self.peer_profile(is_group, group_id, user_id)
+        self.channel_peer_model("qq", is_group, group_id, user_id)
+    }
+
+    pub fn channel_peer_model(
+        &self,
+        channel: &str,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+    ) -> Option<String> {
+        self.channel_peer_profile(channel, is_group, group_id, user_id)
             .and_then(|p| p.trimmed_model().map(str::to_owned))
+    }
+
+    /// Persist or clear a per-peer model override directly in `peers/*.toml` so both
+    /// admin slash commands and external config edits share one hot-reloaded SSOT.
+    pub fn set_peer_model(
+        &self,
+        channel: &str,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+        model: Option<&str>,
+    ) -> Result<PathBuf, String> {
+        let path = self
+            .channel_peer_profile_path(channel, is_group, group_id, user_id)
+            .ok_or_else(|| "无法定位该聊天的 peer 配置文件路径".to_string())?;
+        let trimmed_model = model.map(str::trim).filter(|s| !s.is_empty());
+
+        let mut table: toml::Table = if path.is_file() {
+            let raw = fs::read_to_string(&path)
+                .map_err(|e| format!("读取 {} 失败: {e}", path.display()))?;
+            toml::from_str::<toml::Table>(&raw)
+                .map_err(|e| format!("解析 {} 失败: {e}", path.display()))?
+        } else {
+            toml::Table::new()
+        };
+
+        if let Some(m) = trimmed_model {
+            table.insert("model".to_string(), toml::Value::String(m.to_string()));
+        } else {
+            table.remove("model");
+        }
+
+        if table.is_empty() {
+            if path.exists() {
+                fs::remove_file(&path)
+                    .map_err(|e| format!("删除空配置 {} 失败: {e}", path.display()))?;
+            }
+        } else {
+            if let Some(parent) = path.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| format!("创建目录 {} 失败: {e}", parent.display()))?;
+            }
+            let serialized = toml::to_string_pretty(&table)
+                .map_err(|e| format!("序列化 peer 配置失败: {e}"))?;
+            let tmp = path.with_extension(format!("toml.{}.tmp", std::process::id()));
+            fs::write(&tmp, serialized)
+                .map_err(|e| format!("写入临时配置 {} 失败: {e}", tmp.display()))?;
+            if let Err(e) = fs::rename(&tmp, &path) {
+                let _ = fs::remove_file(&tmp);
+                return Err(format!("替换配置 {} 失败: {e}", path.display()));
+            }
+        }
+
+        let mut cache = peer_profile_cache()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        cache.remove(&path);
+        Ok(path)
     }
 
     pub fn group_default_model(&self) -> Option<String> {
@@ -2254,23 +2347,19 @@ impl AppConfig {
         }
     }
 
-    /// Resolve effective model for a chat turn:
-    /// 1. Explicit per-chat Admin override (`state.json`)
-    /// 2. Per-peer profile (`peers/group_<id>.toml` or `peers/private_<id>.toml`)
-    /// 3. Hot-reloaded scope default (`group_default_model` for groups, `guest_default_model` for guest DMs)
-    /// 4. Global runtime default (`default_model` / backend default)
+    /// Resolve effective model for a chat turn purely from hot-reloaded disk configs:
+    /// 1. Per-peer config (`peers/[tg_]group_<id>.toml` or `peers/[tg_]private_<id>.toml`)
+    /// 2. Hot-reloaded scope default (`group_default_model` for groups, `guest_default_model` for guest DMs)
+    /// 3. Global runtime default (`default_model` / backend default)
     pub fn effective_chat_model(
         &self,
-        session_model: Option<String>,
+        channel: &str,
         is_group: bool,
         group_id: Option<i64>,
         user_id: i64,
         full_access: bool,
     ) -> Option<String> {
-        session_model
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .or_else(|| self.peer_model(is_group, group_id, user_id))
+        self.channel_peer_model(channel, is_group, group_id, user_id)
             .or_else(|| {
                 if is_group {
                     self.group_default_model()
@@ -3031,36 +3120,83 @@ group_forward_threshold = 220
     }
 
     #[test]
-    fn effective_chat_model_respects_scope_defaults_and_priority() {
+    fn effective_chat_model_respects_config_ssot_and_peer_writes() {
+        let dir = env::temp_dir().join(format!(
+            "madoka-peer-model-test-{}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+
         let mut cfg = test_app_config();
+        cfg.peers_dir = dir.clone();
         cfg.default_model = Some("global-pro".to_string());
-        cfg.group_default_model = Some("group-flash".to_string());
-        cfg.guest_default_model = Some("guest-lite".to_string());
+        cfg.group_default_model = Some("group-neon".to_string());
+        cfg.guest_default_model = Some("guest-neon".to_string());
 
         // Owner private chat stays on global default
         assert_eq!(
-            cfg.effective_chat_model(None, false, None, 10001, true).as_deref(),
+            cfg.effective_chat_model("qq", false, None, 10001, true)
+                .as_deref(),
             Some("global-pro")
         );
         // Guest private chat falls back to guest_default_model
         assert_eq!(
-            cfg.effective_chat_model(None, false, None, 20002, false).as_deref(),
-            Some("guest-lite")
+            cfg.effective_chat_model("qq", false, None, 20002, false)
+                .as_deref(),
+            Some("guest-neon")
         );
-        // Group chat (whether triggered by guest or admin) uses group_default_model
+        // Group chat uses group_default_model
         assert_eq!(
-            cfg.effective_chat_model(None, true, Some(99999), 20002, false).as_deref(),
-            Some("group-flash")
+            cfg.effective_chat_model("qq", true, Some(99999), 20002, false)
+                .as_deref(),
+            Some("group-neon")
         );
+
+        // Writing a per-group override via set_peer_model takes effect immediately
+        let grp_file = cfg
+            .set_peer_model("qq", true, Some(99999), 10001, Some("custom-high"))
+            .unwrap();
+        assert!(grp_file.is_file());
         assert_eq!(
-            cfg.effective_chat_model(None, true, Some(99999), 10001, true).as_deref(),
-            Some("group-flash")
-        );
-        // Explicit admin session override always wins
-        assert_eq!(
-            cfg.effective_chat_model(Some("custom-high".into()), true, Some(99999), 20002, false)
+            cfg.effective_chat_model("qq", true, Some(99999), 20002, false)
                 .as_deref(),
             Some("custom-high")
         );
+
+        // Clearing model removes empty peer file and falls back to group_default_model
+        cfg.set_peer_model("qq", true, Some(99999), 10001, None)
+            .unwrap();
+        assert!(!grp_file.exists());
+        assert_eq!(
+            cfg.effective_chat_model("qq", true, Some(99999), 20002, false)
+                .as_deref(),
+            Some("group-neon")
+        );
+
+        // Clearing model preserves sibling peer settings (e.g. banter = true)
+        fs::write(&grp_file, "model = \"old\"\nbanter = true\n").unwrap();
+        cfg.set_peer_model("qq", true, Some(99999), 10001, None)
+            .unwrap();
+        assert!(grp_file.is_file());
+        assert!(cfg.allows_banter_in_group(99999));
+        assert_eq!(
+            cfg.effective_chat_model("qq", true, Some(99999), 20002, false)
+                .as_deref(),
+            Some("group-neon")
+        );
+
+        // Telegram negative group IDs work cleanly too
+        let tg_file = cfg
+            .set_peer_model("tg", true, Some(-100555), 10001, Some("tg-special"))
+            .unwrap();
+        assert!(tg_file.ends_with("tg_group_-100555.toml"));
+        assert_eq!(
+            cfg.effective_chat_model("tg", true, Some(-100555), 20002, false)
+                .as_deref(),
+            Some("tg-special")
+        );
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

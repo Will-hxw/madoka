@@ -248,10 +248,12 @@ impl StateStore {
             .and_then(|b| b.active_uuid.clone())
     }
 
+    #[allow(dead_code)]
     pub fn model(&self, chat_key: &str) -> Option<String> {
         self.data.chats.get(chat_key).and_then(|b| b.model.clone())
     }
 
+    #[allow(dead_code)]
     pub fn set_model(&mut self, chat_key: &str, model: String) -> Result<(), String> {
         if self
             .data

@@ -70,7 +70,7 @@ proxy_url = ""
 # default_model = "gemini-2.5-pro"
 
 # Optional hot-reloaded default models for group chats and guest DMs
-# (priority: admin `/a model switch` > `peers/*.toml` > scope default > `default_model`)
+# (pure config SSOT: `peers/[tg_]group_<id>.toml` or `peers/[tg_]private_<id>.toml` > scope default > `default_model`)
 # group_default_model = "gemini-2.5-flash"
 # guest_default_model = "gemini-2.5-flash"
 
