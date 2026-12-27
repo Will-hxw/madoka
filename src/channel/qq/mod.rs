@@ -4866,6 +4866,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
         }
     }
 
+    let is_owner = ctx.cfg.is_owner(event.user_id);
     let has_full_access = ctx.cfg.has_full_access(event.user_id);
     let chat_key = chat_scope_key(has_full_access, is_group, event.group_id, event.user_id);
     let role_tag = if has_full_access { "满血" } else { "只读+搜索" };
@@ -4874,7 +4875,7 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
     match cmd {
         Command::Help => {
             let prefix_hint = if is_group { "@我 /a" } else { "/a" };
-            let help = format!(
+            let mut help = format!(
                 "Antigravity ({role_tag})\n\
                 {prefix_hint} new [问题] - 新建会话\n\
                 {prefix_hint} ls - 查看最近会话\n\
@@ -4885,9 +4886,14 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
                 {prefix_hint} fork <问题> - 强制开临时旁支立刻回复（不打断主任务）\n\
                 {prefix_hint} takeover <问题> - 旧任务转后台跑完，新主会话立刻接管\n\
                 {prefix_hint} queue <问题> - 强制排队等待上一轮结束\n\
-                {prefix_hint} model switch <模型> - 切换模型\n\
                 {prefix_hint} <问题> - 继续当前会话提问"
             );
+            if is_owner {
+                help.push_str(&format!(
+                    "\n{prefix_hint} model - 查看当前与可用模型（仅管理员）\n\
+                    {prefix_hint} model switch <模型|default> - 切换或恢复默认模型（仅管理员）"
+                ));
+            }
             if !is_cancelled(&cancel_rx) {
                 send_reply(&event, &help);
             }
@@ -5356,19 +5362,22 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             }
         }
         Command::ModelInfo => {
+            if !is_owner {
+                if !is_cancelled(&cancel_rx) {
+                    send_reply(&event, "只有管理员可以查看或切换模型哦～");
+                }
+                return;
+            }
             let cur_model = {
                 let store = ctx.state.lock().await;
-                store
-                    .model(&chat_key)
-                    .or_else(|| {
-                        ctx.cfg
-                            .peer_model(event.is_group(), event.group_id, event.user_id)
-                    })
-                    .or_else(|| {
-                        ctx.cfg
-                            .runtime_model(ctx.cfg.model_backend)
-                            .map(str::to_owned)
-                    })
+                ctx.cfg
+                    .effective_chat_model(
+                        store.model(&chat_key),
+                        event.is_group(),
+                        event.group_id,
+                        event.user_id,
+                        has_full_access,
+                    )
                     .unwrap_or_else(|| "默认".to_string())
             };
             match ctx.runner.list_models(cancel_rx.clone()).await {
@@ -5391,15 +5400,43 @@ async fn handle_message(ctx: Arc<AppCtx>, bot: Arc<RuntimeBot>, event: Arc<MsgEv
             }
         }
         Command::ModelSwitch(model_name) => {
+            if !is_owner {
+                if !is_cancelled(&cancel_rx) {
+                    send_reply(&event, "只有管理员可以切换模型哦～");
+                }
+                return;
+            }
+            let trimmed = model_name.trim();
+            let is_reset = matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "default" | "reset" | "auto" | "none" | "clear"
+            );
             let res = {
                 let mut store = ctx.state.lock().await;
-                store.set_model(&chat_key, model_name.clone())
+                if is_reset {
+                    store.clear_model(&chat_key)
+                } else {
+                    store.set_model(&chat_key, trimmed.to_string())
+                }
             };
             if is_cancelled(&cancel_rx) {
                 return;
             }
             match res {
-                Ok(()) => send_reply(&event, &format!("已将当前聊天模型切换为: {model_name}")),
+                Ok(()) if is_reset => {
+                    let eff = ctx
+                        .cfg
+                        .effective_chat_model(
+                            None,
+                            event.is_group(),
+                            event.group_id,
+                            event.user_id,
+                            has_full_access,
+                        )
+                        .unwrap_or_else(|| "默认".to_string());
+                    send_reply(&event, &format!("已恢复当前聊天为默认模型设置（当前生效: {eff}）"));
+                }
+                Ok(()) => send_reply(&event, &format!("已将当前聊天模型切换为: {trimmed}")),
                 Err(e) => send_reply(&event, &format!("切换模型失败: {e}")),
             }
         }
@@ -6680,17 +6717,13 @@ async fn run_ask_core(
         } else {
             store.active_uuid(chat_key)
         };
-        let peer_model = ctx
-            .cfg
-            .peer_model(event.is_group(), event.group_id, event.user_id);
-        let base_model = store
-            .model(chat_key)
-            .or(peer_model)
-            .or_else(|| {
-                ctx.cfg
-                    .runtime_model(ctx.cfg.model_backend)
-                    .map(str::to_owned)
-            });
+        let base_model = ctx.cfg.effective_chat_model(
+            store.model(chat_key),
+            event.is_group(),
+            event.group_id,
+            event.user_id,
+            full_access,
+        );
         let model = if is_side_branch {
             ctx.cfg.side_model.clone().or(base_model)
         } else {
@@ -7718,11 +7751,14 @@ async fn handle_wakeup_event(
     let (active_uuid, model, last_soul_hash, turns_since_soul, last_compaction_step) = {
         let store = ctx.state.lock().await;
         let uuid = store.active_uuid(&ev.chat_key);
-        let model = store.model(&ev.chat_key).or_else(|| {
-            ctx.cfg
-                .runtime_model(ctx.cfg.model_backend)
-                .map(str::to_owned)
-        });
+        let is_grp_wakeup = ev.group_id.is_some() || is_shared_group_key(&ev.chat_key);
+        let model = ctx.cfg.effective_chat_model(
+            store.model(&ev.chat_key),
+            is_grp_wakeup,
+            ev.group_id,
+            ev.target_qq.unwrap_or(0),
+            true,
+        );
         let (soul_hash, turns_since_soul, last_compaction_step) =
             store.soul_state(&ev.chat_key, uuid.as_deref());
         (uuid, model, soul_hash, turns_since_soul, last_compaction_step)

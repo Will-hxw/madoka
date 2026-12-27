@@ -69,6 +69,11 @@ proxy_url = ""
 # Optional default model override (leave commented to use runtime default)
 # default_model = "gemini-2.5-pro"
 
+# Optional hot-reloaded default models for group chats and guest DMs
+# (priority: admin `/a model switch` > `peers/*.toml` > scope default > `default_model`)
+# group_default_model = "gemini-2.5-flash"
+# guest_default_model = "gemini-2.5-flash"
+
 # Optional auto-compact threshold passed to runtime (e.g. "0.8" or "off")
 # auto_compact_override = "0.8"
 

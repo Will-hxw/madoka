@@ -669,6 +669,10 @@ pub struct FileConfig {
     #[serde(default)]
     pub default_model: Option<String>,
     #[serde(default)]
+    pub group_default_model: Option<String>,
+    #[serde(default)]
+    pub guest_default_model: Option<String>,
+    #[serde(default)]
     pub auto_compact_override: Option<String>,
     #[serde(default = "default_owner_mode")]
     pub owner_mode: String,
@@ -920,6 +924,8 @@ impl Default for FileConfig {
             guest_image_gen_cooldown_secs: default_guest_image_gen_cooldown_secs(),
             proxy_url: default_proxy_url(),
             default_model: None,
+            group_default_model: None,
+            guest_default_model: None,
             auto_compact_override: None,
             owner_mode: default_owner_mode(),
             timeout_secs: default_timeout_secs(),
@@ -985,6 +991,8 @@ impl ConfigFileStamp {
 
 #[derive(Debug, Clone)]
 struct DynamicRuntimePolicy {
+    group_default_model: Option<String>,
+    guest_default_model: Option<String>,
     short_bubble_qq: HashSet<i64>,
     banter_groups: HashSet<i64>,
     banter_prompt_path: Option<PathBuf>,
@@ -1003,6 +1011,31 @@ struct DynamicRuntimePolicy {
 
 impl DynamicRuntimePolicy {
     fn from_file_config(file_cfg: &FileConfig) -> Result<Self, String> {
+        let group_default_model = env::var("MADOKA_GROUP_DEFAULT_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                file_cfg
+                    .group_default_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+        let guest_default_model = env::var("MADOKA_GUEST_DEFAULT_MODEL")
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| {
+                file_cfg
+                    .guest_default_model
+                    .as_deref()
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_owned)
+            });
+
         let mut ignored_users: HashSet<i64> = file_cfg.ignored_users.iter().copied().collect();
         if let Ok(raw) = env::var("MADOKA_IGNORED_USERS") {
             let parsed = parse_i64_csv(&raw);
@@ -1102,6 +1135,8 @@ impl DynamicRuntimePolicy {
         }
 
         Ok(Self {
+            group_default_model,
+            guest_default_model,
             short_bubble_qq,
             banter_groups,
             banter_prompt_path,
@@ -1381,6 +1416,8 @@ pub struct AppConfig {
     pub guest_image_gen_cooldown_secs: u64,
     pub proxy_url: String,
     pub default_model: Option<String>,
+    pub group_default_model: Option<String>,
+    pub guest_default_model: Option<String>,
     pub auto_compact_override: Option<String>,
     pub owner_mode: String,
     pub timeout_secs: u64,
@@ -1619,6 +1656,8 @@ impl AppConfig {
             .ok()
             .filter(|s| !s.trim().is_empty())
             .or_else(|| file_cfg.default_model.filter(|s| !s.trim().is_empty()));
+        let group_default_model = dynamic_policy.group_default_model.clone();
+        let guest_default_model = dynamic_policy.guest_default_model.clone();
         let auto_compact_override = env::var("AGY_CLI_AUTO_COMPACT_OVERRIDE")
             .ok()
             .filter(|s| !s.trim().is_empty())
@@ -1930,6 +1969,8 @@ impl AppConfig {
             guest_image_gen_cooldown_secs,
             proxy_url,
             default_model,
+            group_default_model,
+            guest_default_model,
             auto_compact_override,
             owner_mode,
             timeout_secs,
@@ -2195,6 +2236,51 @@ impl AppConfig {
     ) -> Option<String> {
         self.peer_profile(is_group, group_id, user_id)
             .and_then(|p| p.trimmed_model().map(str::to_owned))
+    }
+
+    pub fn group_default_model(&self) -> Option<String> {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            policy.group_default_model.clone()
+        } else {
+            self.group_default_model.clone()
+        }
+    }
+
+    pub fn guest_default_model(&self) -> Option<String> {
+        if let Some(policy) = self.hot_dynamic_policy() {
+            policy.guest_default_model.clone()
+        } else {
+            self.guest_default_model.clone()
+        }
+    }
+
+    /// Resolve effective model for a chat turn:
+    /// 1. Explicit per-chat Admin override (`state.json`)
+    /// 2. Per-peer profile (`peers/group_<id>.toml` or `peers/private_<id>.toml`)
+    /// 3. Hot-reloaded scope default (`group_default_model` for groups, `guest_default_model` for guest DMs)
+    /// 4. Global runtime default (`default_model` / backend default)
+    pub fn effective_chat_model(
+        &self,
+        session_model: Option<String>,
+        is_group: bool,
+        group_id: Option<i64>,
+        user_id: i64,
+        full_access: bool,
+    ) -> Option<String> {
+        session_model
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .or_else(|| self.peer_model(is_group, group_id, user_id))
+            .or_else(|| {
+                if is_group {
+                    self.group_default_model()
+                } else if !full_access {
+                    self.guest_default_model()
+                } else {
+                    None
+                }
+            })
+            .or_else(|| self.runtime_model(self.model_backend).map(str::to_owned))
     }
 
     pub fn peer_voice_mode(
@@ -2494,6 +2580,8 @@ pub(crate) fn test_app_config() -> AppConfig {
         guest_image_gen_cooldown_secs: default_guest_image_gen_cooldown_secs(),
         proxy_url: String::new(),
         default_model: None,
+        group_default_model: None,
+        guest_default_model: None,
         auto_compact_override: None,
         owner_mode: default_owner_mode(),
         timeout_secs: 0,
@@ -2940,5 +3028,39 @@ group_forward_threshold = 220
         assert_eq!(cfg.peer_voice_mode(false, None, 100001), PeerVoiceMode::Dual);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn effective_chat_model_respects_scope_defaults_and_priority() {
+        let mut cfg = test_app_config();
+        cfg.default_model = Some("global-pro".to_string());
+        cfg.group_default_model = Some("group-flash".to_string());
+        cfg.guest_default_model = Some("guest-lite".to_string());
+
+        // Owner private chat stays on global default
+        assert_eq!(
+            cfg.effective_chat_model(None, false, None, 10001, true).as_deref(),
+            Some("global-pro")
+        );
+        // Guest private chat falls back to guest_default_model
+        assert_eq!(
+            cfg.effective_chat_model(None, false, None, 20002, false).as_deref(),
+            Some("guest-lite")
+        );
+        // Group chat (whether triggered by guest or admin) uses group_default_model
+        assert_eq!(
+            cfg.effective_chat_model(None, true, Some(99999), 20002, false).as_deref(),
+            Some("group-flash")
+        );
+        assert_eq!(
+            cfg.effective_chat_model(None, true, Some(99999), 10001, true).as_deref(),
+            Some("group-flash")
+        );
+        // Explicit admin session override always wins
+        assert_eq!(
+            cfg.effective_chat_model(Some("custom-high".into()), true, Some(99999), 20002, false)
+                .as_deref(),
+            Some("custom-high")
+        );
     }
 }

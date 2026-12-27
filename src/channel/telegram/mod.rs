@@ -737,14 +737,14 @@ fn help_text(cfg: &AppConfig, is_owner: bool) -> String {
         /switch <编号> - 切换到历史会话\n\
         /status - 查看当前会话与运行状态\n\
         /stop - 中断正在进行的回复\n\
-        /model - 查看可用模型\n\
-        /model switch <模型名> - 切换当前会话模型\n\
         /jobs - 查看后台任务状态",
         cfg.model_backend.as_str()
     );
     if is_owner {
         text.push_str(
-            "\n\n管理员白名单审核指令：\n\
+            "\n\n管理员指令：\n\
+            /model - 查看当前与可用模型\n\
+            /model switch <模型名|default> - 切换或恢复默认模型\n\
             /pending - 查看待审核申请\n\
             /whitelist - 查看已加白/已拒绝名单\n\
             /allow <用户或群ID> - 批准并通知对方\n\
@@ -1320,13 +1320,15 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
         Command::Status => {
             let state = ctx.state.lock().await;
             let active = state.active_uuid(&chat_key);
-            let model = state
-                .model(&chat_key)
-                .or_else(|| {
-                    ctx.cfg
-                        .runtime_model(ctx.cfg.model_backend)
-                        .map(str::to_owned)
-                })
+            let model = ctx
+                .cfg
+                .effective_chat_model(
+                    state.model(&chat_key),
+                    is_group,
+                    is_group.then_some(msg.chat.id),
+                    sender.id,
+                    full_access,
+                )
                 .unwrap_or_else(|| "default".to_string());
             drop(state);
             let running = ctx.active_cancels.lock().await.contains_key(&chat_key);
@@ -1374,21 +1376,69 @@ async fn handle_telegram_message(ctx: Arc<TgCtx>, msg: TgMessage) {
             }
         }
         Command::ModelInfo => {
+            if !is_owner {
+                let _ = ctx
+                    .tg
+                    .send_text(msg.chat.id, "只有管理员可以查看或切换模型哦～", reply_to)
+                    .await;
+                return;
+            }
+            let cur_model = {
+                let state = ctx.state.lock().await;
+                ctx.cfg
+                    .effective_chat_model(
+                        state.model(&chat_key),
+                        is_group,
+                        is_group.then_some(msg.chat.id),
+                        sender.id,
+                        full_access,
+                    )
+                    .unwrap_or_else(|| "default".to_string())
+            };
             let (_tx, rx) = watch::channel(false);
             let res = ctx.runner.list_models(rx).await;
             let text = match res {
-                Ok(list) => list,
+                Ok(list) => format!("当前模型：{cur_model}\n\n可用模型：\n{list}"),
                 Err(AgentError::Cancelled) => "已取消查询模型列表".to_string(),
-                Err(AgentError::Failed(e)) => format!("查询模型列表失败：{e}"),
+                Err(AgentError::Failed(e)) => format!("当前模型：{cur_model}\n查询模型列表失败：{e}"),
             };
             let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
         }
         Command::ModelSwitch(target) => {
+            if !is_owner {
+                let _ = ctx
+                    .tg
+                    .send_text(msg.chat.id, "只有管理员可以切换模型哦～", reply_to)
+                    .await;
+                return;
+            }
+            let trimmed = target.trim();
+            let is_reset = matches!(
+                trimmed.to_ascii_lowercase().as_str(),
+                "default" | "reset" | "auto" | "none" | "clear"
+            );
             let mut state = ctx.state.lock().await;
-            let res = state.set_model(&chat_key, target.clone());
+            let res = if is_reset {
+                state.clear_model(&chat_key)
+            } else {
+                state.set_model(&chat_key, trimmed.to_string())
+            };
             drop(state);
             let text = match res {
-                Ok(()) => format!("当前会话模型已切换为：{target}"),
+                Ok(()) if is_reset => {
+                    let eff = ctx
+                        .cfg
+                        .effective_chat_model(
+                            None,
+                            is_group,
+                            is_group.then_some(msg.chat.id),
+                            sender.id,
+                            full_access,
+                        )
+                        .unwrap_or_else(|| "default".to_string());
+                    format!("已恢复当前会话为默认模型设置（当前生效：{eff}）")
+                }
+                Ok(()) => format!("当前会话模型已切换为：{trimmed}"),
                 Err(e) => format!("切换模型失败：{e}"),
             };
             let _ = ctx.tg.send_text(msg.chat.id, &text, reply_to).await;
@@ -1609,11 +1659,13 @@ async fn run_agent_turn(
         } else {
             state.active_uuid(chat_key)
         };
-        let model = state.model(chat_key).or_else(|| {
-            ctx.cfg
-                .runtime_model(ctx.cfg.model_backend)
-                .map(str::to_owned)
-        });
+        let model = ctx.cfg.effective_chat_model(
+            state.model(chat_key),
+            is_group,
+            is_group.then_some(msg.chat.id),
+            sender.id,
+            full_access,
+        );
         let (sh, turns, cp) = state.soul_state(chat_key, uuid.as_deref());
         (uuid, model, sh, turns, cp)
     };
@@ -2205,11 +2257,14 @@ async fn handle_tg_wakeup_event(
     let (active_uuid, model, last_soul_hash, turns_since_soul, last_compaction_step) = {
         let state = ctx.state.lock().await;
         let uuid = state.active_uuid(&ev.chat_key);
-        let model = state.model(&ev.chat_key).or_else(|| {
-            ctx.cfg
-                .runtime_model(ctx.cfg.model_backend)
-                .map(str::to_owned)
-        });
+        let is_grp_wakeup = ev.chat_id < 0 || is_shared_group_key(&ev.chat_key);
+        let model = ctx.cfg.effective_chat_model(
+            state.model(&ev.chat_key),
+            is_grp_wakeup,
+            is_grp_wakeup.then_some(ev.chat_id),
+            ev.chat_id,
+            true,
+        );
         let (sh, turns, cp) = state.soul_state(&ev.chat_key, uuid.as_deref());
         (uuid, model, sh, turns, cp)
     };

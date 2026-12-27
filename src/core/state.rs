@@ -267,6 +267,21 @@ impl StateStore {
         self.save()
     }
 
+    pub fn clear_model(&mut self, chat_key: &str) -> Result<(), String> {
+        if self
+            .data
+            .chats
+            .get(chat_key)
+            .is_none_or(|b| b.model.is_none())
+        {
+            return Ok(());
+        }
+        if let Some(binding) = self.data.chats.get_mut(chat_key) {
+            binding.model = None;
+        }
+        self.save()
+    }
+
     pub fn clear_active(&mut self, chat_key: &str) -> Result<(), String> {
         if self
             .data
