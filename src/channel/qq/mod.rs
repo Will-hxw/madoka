@@ -7688,7 +7688,7 @@ async fn run_proactive_banter_turn(
 
     let max_stale = proactive_cfg.max_staleness;
     model_prompt.push_str(&format!(
-        "[本群最近 {} 条群聊记录（按时间从早到晚排列；标注「可串」的消息仍在时效窗口内，标注「仅背景」的旧消息仅用于理解前情与梗）：\n",
+        "[本群最近 {} 条群聊记录（按时间从早到晚排列；严格遵守「越临近越优先」——越靠近末尾的新消息优先级越高，标注「仅背景」的旧消息仅用于理解前情与梗）：\n",
         recent.len()
     ));
     for entry in &recent {
@@ -7703,10 +7703,14 @@ async fn run_proactive_banter_turn(
         let age_part = match ctx.proactive.message_seq(gid, entry.message_id) {
             Some(seq) => {
                 let after = ticket.trigger_seq.saturating_sub(seq);
-                if after <= u64::from(max_stale) {
-                    format!("距最新 {after} 条 · 可串")
-                } else {
+                if after > u64::from(max_stale) {
                     format!("距最新 {after} 条 · 仅背景")
+                } else if after <= 3 {
+                    format!("距最新 {after} 条 · 最优先")
+                } else if after <= 8 {
+                    format!("距最新 {after} 条 · 高优先")
+                } else {
+                    format!("距最新 {after} 条 · 可串·次选")
                 }
             }
             None => "仅背景".to_string(),
@@ -7720,10 +7724,11 @@ async fn run_proactive_banter_turn(
     model_prompt.push_str(&format!(
         "【主动串子任务】现在没人 @ 你，是你自己暗中观察群聊后决定要不要顺手插嘴串一句：\n\
 1. 必须全程使用串子/整活模式（严禁长篇大论、客服腔、说教或自我介绍「我来主动冒泡了」）；\n\
-2. 从上方标注「可串」的近期消息里，挑出**最能串、最值得接梗的那 1 条**（优先选靠后、留有时效余量的消息），在回复最开头写 `[reply:<消息ID>]` 指定回复目标，然后直接开串；\n\
+2. **越临近越优先**：拉取往前 {} 条记录是为了帮你完整看懂上下文和梗的来龙去脉，但挑回复目标时请严格按「越靠近末尾越优先」排序——优先盯住末尾标「最优先」「高优先」的几条正在发生的话头；除非较早一点（且仍在时效内）的某条有绝对压倒性的神梗，否则不要去挖十几条前已经翻篇的旧话！选好后在回复最开头写 `[reply:<消息ID>]` 指定回复目标，然后直接开串；\n\
 3. 招式自然混搭：极简暴击 / 抽象符号直球糊脸 / 定型文 / 一本正经胡说八道 / 单发 `[sticker:ID]` / `[poke:QQ号]` / 或用 `qqscope ... react <消息ID> <emoji>` 贴表情后补短刀或直接输出 `[[noreply]]`；\n\
 4. 时效硬红线：如果所选目标之后群里新消息超过 {max_stale} 条，回复会被立刻作废中止，所以别磨蹭、也别选已经标「仅背景」的旧消息；\n\
-5. 宁缺毋滥：如果最近大家在聊严肃正事、求帮忙、情绪不好，或者全是无聊水群实在没啥好串的，请直接只输出 `[[noreply]]` 继续安静潜水。\n"
+5. 宁缺毋滥：如果最近大家在聊严肃正事、求帮忙、情绪不好，或者全是无聊水群实在没啥好串的，请直接只输出 `[[noreply]]` 继续安静潜水。\n",
+        recent.len()
     ));
 
     let ask_res = ctx
