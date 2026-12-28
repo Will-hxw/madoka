@@ -9,5 +9,6 @@ pub mod config;
 pub mod group_join;
 pub mod loop_guard;
 pub mod persona;
+pub mod proactive;
 pub mod reply;
 pub mod state;

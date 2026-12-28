@@ -897,7 +897,20 @@ struct TgCtx {
 pub async fn run_telegram_bot(cfg: AppConfig) -> Result<(), String> {
     validate_telegram_token(&cfg.telegram.bot_token)?;
     let tg = TgClient::new(&cfg)?;
-    let me = tg.get_me().await?;
+    let mut connect_backoff_secs: u64 = 1;
+    let me = loop {
+        match tg.get_me().await {
+            Ok(me) => break me,
+            Err(err) => {
+                let sanitized = err.replace(&cfg.telegram.bot_token, "<redacted>");
+                eprintln!(
+                    "[telegram] initial getMe failed ({sanitized}); retrying in {connect_backoff_secs}s"
+                );
+                tokio::time::sleep(Duration::from_secs(connect_backoff_secs)).await;
+                connect_backoff_secs = (connect_backoff_secs * 2).min(15);
+            }
+        }
+    };
     let runner = build_runtime(cfg.clone())?;
     let state = StateStore::load(cfg.state_path.clone());
     let access = TelegramAccessStore::load(cfg.telegram_access_path());

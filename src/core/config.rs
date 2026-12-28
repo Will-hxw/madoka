@@ -1273,6 +1273,63 @@ impl PeerVoiceMode {
     }
 }
 
+fn default_proactive_frequency() -> u32 {
+    200
+}
+
+fn default_proactive_max_staleness() -> u32 {
+    20
+}
+
+fn default_proactive_context_messages() -> usize {
+    50
+}
+
+/// Optional per-group proactive banter reply settings stored inside `group_<group_id>.toml`.
+/// Only takes effect when BOTH `banter = true` and `[proactive_reply] enabled = true`.
+#[derive(Debug, Clone, Deserialize, Serialize, PartialEq, Eq)]
+pub struct ProactiveReplyConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Expected eligible group messages between proactive banter replies (default: 200).
+    #[serde(default = "default_proactive_frequency")]
+    pub frequency: u32,
+    /// Maximum subsequent messages allowed after the chosen target message before aborting (default: 20).
+    #[serde(default = "default_proactive_max_staleness")]
+    pub max_staleness: u32,
+    /// Number of recent group messages pulled for context when triggered (default: 50).
+    #[serde(default = "default_proactive_context_messages")]
+    pub context_messages: usize,
+    /// Dedicated model/thinking override for proactive banter mode (e.g. "gemini-helium-low").
+    #[serde(default)]
+    pub model: Option<String>,
+}
+
+impl Default for ProactiveReplyConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            frequency: default_proactive_frequency(),
+            max_staleness: default_proactive_max_staleness(),
+            context_messages: default_proactive_context_messages(),
+            model: None,
+        }
+    }
+}
+
+impl ProactiveReplyConfig {
+    pub fn trimmed_model(&self) -> Option<&str> {
+        self.model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+    }
+
+    pub fn clamped_context_messages(&self) -> usize {
+        self.context_messages.clamp(1, 200)
+    }
+}
+
 /// Optional per-user (`private_<qq>.toml`) or per-group (`group_<group_id>.toml`)
 /// configuration stored in `peers_dir` (default: `~/.madoka/peers/`) and hot-reloaded
 /// on every turn without restarting the bot.
@@ -1290,6 +1347,8 @@ pub struct PeerProfile {
     pub short_bubble: Option<bool>,
     #[serde(default)]
     pub banter: Option<bool>,
+    #[serde(default)]
+    pub proactive_reply: Option<ProactiveReplyConfig>,
     #[serde(default)]
     pub group_context_limit: Option<usize>,
     #[serde(default)]
@@ -1367,10 +1426,12 @@ fn load_peer_profile_cached(path: &Path) -> Option<Arc<PeerProfile>> {
     };
 
     eprintln!(
-        "[config] loaded peer profile {} (model={:?}, voice_mode={:?}, has_prompt={})",
+        "[config] loaded peer profile {} (model={:?}, voice_mode={:?}, banter={:?}, proactive_enabled={:?}, has_prompt={})",
         path.display(),
         parsed.trimmed_model(),
         parsed.voice_mode,
+        parsed.banter,
+        parsed.proactive_reply.as_ref().map(|p| p.enabled),
         parsed
             .system_prompt
             .as_deref()
@@ -2475,6 +2536,33 @@ impl AppConfig {
         self.banter_groups.contains(&group_id)
     }
 
+    /// Return hot-reloaded proactive banter configuration for a QQ group.
+    /// Strictly requires BOTH per-group `[proactive_reply] enabled = true` AND banter mode enabled.
+    pub fn proactive_reply_config(&self, group_id: i64) -> Option<ProactiveReplyConfig> {
+        if !self.allows_banter_in_group(group_id) {
+            return None;
+        }
+        let profile = self.peer_profile(true, Some(group_id), 0)?;
+        let cfg = profile.proactive_reply.as_ref()?;
+        if !cfg.enabled {
+            return None;
+        }
+        Some(cfg.clone())
+    }
+
+    /// Resolve the model used for proactive banter mode in a group:
+    /// `proactive_reply.model` > group peer `model` > `group_default_model` > global `default_model`.
+    pub fn proactive_reply_model(
+        &self,
+        group_id: i64,
+        proactive_cfg: &ProactiveReplyConfig,
+    ) -> Option<String> {
+        proactive_cfg
+            .trimmed_model()
+            .map(str::to_owned)
+            .or_else(|| self.effective_chat_model("qq", true, Some(group_id), 0, false))
+    }
+
     pub fn banter_prompt_path(&self) -> Option<PathBuf> {
         if let Some(policy) = self.hot_dynamic_policy() {
             return policy.banter_prompt_path.clone();
@@ -3196,6 +3284,103 @@ group_forward_threshold = 220
                 .as_deref(),
             Some("tg-special")
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn proactive_reply_config_requires_banter_and_resolves_dedicated_model() {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!(
+            "madoka-proactive-cfg-test-{}-{}",
+            std::process::id(),
+            nanos
+        ));
+        fs::create_dir_all(&dir).unwrap();
+
+        let mut cfg = test_app_config();
+        cfg.peers_dir = dir.clone();
+        cfg.default_model = Some("global-pro".to_string());
+        cfg.group_default_model = Some("group-default".to_string());
+
+        let grp_path = dir.join("group_300001.toml");
+
+        // Disabled by default when no peer file exists.
+        assert!(cfg.proactive_reply_config(300001).is_none());
+
+        // Enabling proactive_reply WITHOUT banter = true must NOT activate it.
+        fs::write(
+            &grp_path,
+            r#"
+[proactive_reply]
+enabled = true
+frequency = 150
+"#,
+        )
+        .unwrap();
+        assert!(!cfg.allows_banter_in_group(300001));
+        assert!(cfg.proactive_reply_config(300001).is_none());
+
+        // Enabling banter = true activates proactive_reply with defaults and overrides.
+        fs::write(
+            &grp_path,
+            r#"
+banter = true
+
+[proactive_reply]
+enabled = true
+"#,
+        )
+        .unwrap();
+        let active_default = cfg.proactive_reply_config(300001).expect("enabled with banter");
+        assert_eq!(active_default.frequency, 200);
+        assert_eq!(active_default.max_staleness, 20);
+        assert_eq!(active_default.context_messages, 50);
+        assert_eq!(
+            cfg.proactive_reply_model(300001, &active_default).as_deref(),
+            Some("group-default")
+        );
+
+        // Dedicated proactive model overrides group peer model and group default.
+        fs::write(
+            &grp_path,
+            r#"
+model = "group-peer-model"
+banter = true
+
+[proactive_reply]
+enabled = true
+frequency = 120
+max_staleness = 12
+context_messages = 40
+model = "gemini-helium-low"
+"#,
+        )
+        .unwrap();
+        let active_custom = cfg.proactive_reply_config(300001).expect("hot-reloaded custom");
+        assert_eq!(active_custom.frequency, 120);
+        assert_eq!(active_custom.max_staleness, 12);
+        assert_eq!(active_custom.context_messages, 40);
+        assert_eq!(
+            cfg.proactive_reply_model(300001, &active_custom).as_deref(),
+            Some("gemini-helium-low")
+        );
+
+        // Explicitly disabling banter turns proactive_reply off again.
+        fs::write(
+            &grp_path,
+            r#"
+banter = false
+
+[proactive_reply]
+enabled = true
+"#,
+        )
+        .unwrap();
+        assert!(cfg.proactive_reply_config(300001).is_none());
 
         let _ = fs::remove_dir_all(&dir);
     }

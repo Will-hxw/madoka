@@ -134,8 +134,8 @@ group_context_groups = [100000001]
 group_context_default_limit = 15
 group_context_max_chars = 3000
 
-# Groups whitelisted for dynamic playful/banter mode context injection
-# (bot autonomously distinguishes serious requests from banter/shitposting)
+# Legacy fallback banter group list (prefer per-group `banter = true` inside
+# `peers/group_<group_id>.toml` below, which hot-reloads per group).
 banter_groups = []
 # banter_prompt_path = "~/.madoka/BANTER.md"  # Optional hot-reloaded custom prompt override
 
@@ -163,12 +163,21 @@ banter_groups = []
 #   system_prompt = """..."""          # Extra persona/instruction block injected for this chat
 #   system_prompt_path = "elder.md"    # Optional external prompt file (absolute, `~/...`, or relative to peers_dir)
 #   short_bubble = true                # Override short-bubble reply splitting for this user/group
-#   banter = false                     # Override group banter mode (group_<id>.toml)
+#   banter = true                      # Per-group banter mode switch (group_<id>.toml)
 #   group_context_limit = 20           # Override group context history limit (group_<id>.toml)
 #   group_forward_threshold = 180      # Override group long-reply auto-fold threshold (group_<id>.toml)
 #   debounce_text_ms = 1200            # Override text message debounce wait (ms)
 #   debounce_media_ms = 1500           # Override media/voice message debounce wait (ms)
 #   debounce_max_ms = 4000             # Override burst aggregation max cap (ms)
+#
+# Optional per-group proactive banter reply (only takes effect when BOTH `banter = true`
+# AND `[proactive_reply] enabled = true` are set in `group_<group_id>.toml`):
+#   [proactive_reply]
+#   enabled = false                    # Per-group opt-in switch (off by default)
+#   frequency = 200                    # Expected eligible group messages per trigger (0% <= 25%, ~96% in 25%..175%, no hard cap)
+#   max_staleness = 20                 # Abort immediately if > N newer group messages arrive after the chosen target
+#   context_messages = 50              # Recent group messages fetched as context when triggered
+#   model = "gemini-helium-low"        # Optional dedicated model/thinking override for proactive banter mode
 
 # ---------------------------------------------------------------------------
 # 8. Read-Only Group Repository Inspection (reposcope)

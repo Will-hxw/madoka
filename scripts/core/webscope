@@ -7,14 +7,17 @@ import argparse
 import gzip
 import html
 import ipaddress
+import json
 import os
 import re
 import socket
 import sys
+import tempfile
 import urllib.error
 import urllib.parse
 import urllib.request
 import zlib
+from pathlib import Path
 from typing import Dict, List, Optional, Sequence, Tuple
 
 MAX_REDIRECTS = 5
@@ -22,6 +25,9 @@ MAX_DOWNLOAD_BYTES = 6 * 1024 * 1024  # 6 MiB (WeChat articles can be ~4 MiB raw
 DEFAULT_MAX_CHARS = 12000
 HARD_MAX_CHARS = 30000
 REQUEST_TIMEOUT_SECS = 20.0
+MAX_SAVES_PER_TURN = 5
+SOFT_WRAP_LINE_CHARS = 400
+SAFE_NAME_RE = re.compile(r"[^A-Za-z0-9_-]+")
 
 USER_AGENT = (
     "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) "
@@ -281,14 +287,27 @@ def extract_readable_html(raw_html: str, final_url: str) -> str:
         if body_text:
             return "\n".join(header_lines + ["", body_text]).strip()
 
-    # Generic HTML fallback: prefer <article> or <main>, else <body>
-    for tag in ("article", "main", "body"):
-        m = re.search(rf"<{tag}\b[^>]*>(.*?)</{tag}>", raw_html, flags=re.S | re.I)
-        if m:
-            candidate = _strip_html_to_text(m.group(1))
+    # Generic HTML fallback: prefer <main>, then all <article> blocks combined, then <body>
+    m_main = re.search(r"<main\b[^>]*>(.*?)</main>", raw_html, flags=re.S | re.I)
+    if m_main:
+        candidate = _strip_html_to_text(m_main.group(1))
+        if len(candidate) >= 60:
+            body_text = candidate
+
+    if not body_text:
+        articles = re.findall(r"<article\b[^>]*>(.*?)</article>", raw_html, flags=re.S | re.I)
+        if articles:
+            parts = [_strip_html_to_text(a) for a in articles]
+            combined = "\n\n".join(p for p in parts if p)
+            if len(combined) >= 60:
+                body_text = combined
+
+    if not body_text:
+        m_body = re.search(r"<body\b[^>]*>(.*?)</body>", raw_html, flags=re.S | re.I)
+        if m_body:
+            candidate = _strip_html_to_text(m_body.group(1))
             if len(candidate) >= 60:
                 body_text = candidate
-                break
     if not body_text:
         body_text = _strip_html_to_text(raw_html)
 
@@ -302,11 +321,112 @@ def extract_readable_html(raw_html: str, final_url: str) -> str:
     return body_text
 
 
+def _is_within(candidate: Path, root: Path) -> bool:
+    try:
+        cand_real = candidate.resolve(strict=False)
+        root_real = root.resolve(strict=False)
+        cand_real.relative_to(root_real)
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_save_dir(media_dir_arg: Optional[str]) -> Path:
+    env_dir = (os.environ.get("MADOKA_GUEST_MEDIA_DIR") or "").strip()
+    if env_dir:
+        base_dir = Path(env_dir)
+        if media_dir_arg:
+            try:
+                if Path(media_dir_arg).resolve(strict=False) != base_dir.resolve(strict=False):
+                    raise ValueError("--media-dir 必须与 MADOKA_GUEST_MEDIA_DIR 一致")
+            except OSError as e:
+                raise ValueError(f"无效的 --media-dir: {e}") from e
+    elif media_dir_arg:
+        base_dir = Path(media_dir_arg)
+    else:
+        raise ValueError("启用 --save 需要设置 MADOKA_GUEST_MEDIA_DIR 或显式传入 --media-dir")
+
+    web_dir = base_dir / "web"
+    if not _is_within(web_dir, base_dir):
+        raise ValueError("非法保存目录")
+    web_dir.mkdir(parents=True, exist_ok=True)
+    return web_dir
+
+
+def _load_save_count(web_dir: Path) -> int:
+    state_file = web_dir / ".web_turn_state.json"
+    if not state_file.is_file():
+        return 0
+    try:
+        data = json.loads(state_file.read_text(encoding="utf-8"))
+        return max(0, int(data.get("saves", 0)))
+    except Exception:
+        return 0
+
+
+def _bump_save_count(web_dir: Path, count: int) -> None:
+    state_file = web_dir / ".web_turn_state.json"
+    state_file.write_text(json.dumps({"saves": count}), encoding="utf-8")
+
+
+def _sanitize_stem(raw: str, fallback: str) -> str:
+    cleaned = SAFE_NAME_RE.sub("_", raw or "").strip("._-")[:48]
+    return cleaned or fallback
+
+
+def _pick_save_ext(is_raw: bool, is_html: bool, content_type: str, final_url: str) -> str:
+    if not is_raw:
+        return ".txt"
+    ct = (content_type or "").lower()
+    if is_html or "html" in ct:
+        return ".html"
+    if "json" in ct or final_url.lower().endswith(".json"):
+        return ".json"
+    if "javascript" in ct or final_url.lower().endswith(".js"):
+        return ".js"
+    if "css" in ct or final_url.lower().endswith(".css"):
+        return ".css"
+    return ".txt"
+
+
+def _wrap_for_line_reading(text: str, is_html: bool, max_line_chars: int = SOFT_WRAP_LINE_CHARS) -> str:
+    if not text:
+        return text
+    if is_html:
+        text = text.replace("><", ">\n<")
+    out_lines: List[str] = []
+    for line in text.splitlines():
+        if len(line) <= max_line_chars:
+            out_lines.append(line)
+            continue
+        pos = 0
+        n = len(line)
+        while pos < n:
+            end = min(n, pos + max_line_chars)
+            if end < n:
+                # Prefer breaking at a natural delimiter near the window end
+                search_start = pos + max_line_chars // 2
+                cut = -1
+                for sep in (",", ";", " ", ">", "}"):
+                    idx = line.rfind(sep, search_start, end)
+                    if idx > cut:
+                        cut = idx + 1
+                if cut > pos:
+                    end = cut
+            out_lines.append(line[pos:end])
+            pos = end
+    return "\n".join(out_lines) + "\n"
+
+
 def handle_fetch(argv: Sequence[str]) -> int:
     p = argparse.ArgumentParser(prog="webscope fetch", add_help=True)
     p.add_argument("url")
     p.add_argument("--raw", action="store_true", help="输出原始文本（不做 HTML 正文提取）")
     p.add_argument("--max-chars", type=int, default=DEFAULT_MAX_CHARS)
+    p.add_argument("--save", action="store_true", help="将结果落盘到本轮临时沙箱目录，供 read_file 按行分批读取")
+    p.add_argument("--name", default="", help="配合 --save 使用的自定义安全文件名（不含扩展名）")
+    p.add_argument("--media-dir", default="", help="配合 --save 使用的沙箱媒体目录（访客模式强制匹配 MADOKA_GUEST_MEDIA_DIR）")
+    p.add_argument("--no-wrap", action="store_true", help="配合 --save 时不做超长单行自动折行")
     args = p.parse_args(argv)
 
     max_chars = max(500, min(HARD_MAX_CHARS, args.max_chars))
@@ -331,9 +451,46 @@ def handle_fetch(argv: Sequence[str]) -> int:
     is_html = ("html" in ctype.lower()) or ("<html" in text[:1000].lower()) or ("<!doctype html" in text[:1000].lower())
     rendered = text if (args.raw or not is_html) else extract_readable_html(text, final_url)
 
+    if args.save:
+        try:
+            web_dir = _resolve_save_dir(args.media_dir or None)
+        except Exception as e:
+            sys.stderr.write(f"保存失败: {e}\n")
+            return 2
+        used = _load_save_count(web_dir)
+        if used >= MAX_SAVES_PER_TURN:
+            sys.stderr.write(f"本轮网页沙箱保存已达上限（最多 {MAX_SAVES_PER_TURN} 个文件）\n")
+            return 2
+        parsed = urllib.parse.urlparse(final_url)
+        default_stem = f"{parsed.hostname or 'page'}_{Path(parsed.path or 'index').stem or 'index'}"
+        stem = _sanitize_stem(args.name or default_stem, f"page_{used + 1}")
+        ext = _pick_save_ext(args.raw, is_html, ctype, final_url)
+        out_path = web_dir / f"{used + 1:02d}_{stem}{ext}"
+        if not _is_within(out_path, web_dir):
+            sys.stderr.write("保存失败: 非法输出路径\n")
+            return 2
+        to_write = rendered if args.no_wrap else _wrap_for_line_reading(rendered, is_html=args.raw and is_html)
+        out_path.write_text(to_write, encoding="utf-8")
+        _bump_save_count(web_dir, used + 1)
+        lines = to_write.splitlines()
+        size_bytes = out_path.stat().st_size
+        preview_lines = lines[:25]
+        preview = "\n".join(preview_lines)
+        if len(preview) > 2000:
+            preview = preview[:2000] + "\n...[预览已截断]"
+        print(f"HTTP {status} | URL: {final_url}")
+        if truncated_bytes:
+            print(f"[注意：响应体超过 {MAX_DOWNLOAD_BYTES // (1024 * 1024)}MB 上限，已截断读取]")
+        print(f"已保存至: {out_path}")
+        print(f"总行数: {len(lines)} | 字节数: {size_bytes} | 本轮已保存: {used + 1}/{MAX_SAVES_PER_TURN}")
+        print("提示: 请使用 read_file 按 StartLine/EndLine 分批读取（例如 StartLine=1, EndLine=200）")
+        print("--- 开头预览 ---")
+        print(preview)
+        return 0
+
     clipped = len(rendered) > max_chars
     if clipped:
-        rendered = rendered[:max_chars] + f"\n\n[内容过长，已截断至前 {max_chars} 字符]"
+        rendered = rendered[:max_chars] + f"\n\n[内容过长，已截断至前 {max_chars} 字符；如需完整阅读可加 --save 落盘后用 read_file 按行分批读取]"
 
     print(f"HTTP {status} | URL: {final_url}")
     if truncated_bytes:
@@ -416,6 +573,46 @@ def run_self_test() -> int:
     assert "来源/作者: 测试号" in out
     assert "第一段内容" in out and "第二段&细节" in out
     assert "evil()" not in out
+
+    # 4. Multi-article & <main> extraction test
+    multi_article_html = (
+        "<html><head><title>测试试卷</title></head><body><main>"
+        "<article><h3>1. 第一道非常非常长的题目内容，确保超过六十个字符长度阈值以触发提取</h3><p>A 选项一 B 选项二</p></article>"
+        "<article><h3>2. 第二道题目内容，也应当被完整提取出来而不是被截断丢弃</h3><p>A 选项三 B 选项四</p></article>"
+        "</main></body></html>"
+    )
+    out_multi = extract_readable_html(multi_article_html, "https://example.com/quiz")
+    assert "第一道" in out_multi and "第二道" in out_multi, f"Multi-article failed: {out_multi}"
+
+    no_main_multi = multi_article_html.replace("<main>", "<div>").replace("</main>", "</div>")
+    out_no_main = extract_readable_html(no_main_multi, "https://example.com/quiz")
+    assert "第一道" in out_no_main and "第二道" in out_no_main, f"Fallback multi-article failed: {out_no_main}"
+
+    # 5. Line-wrapping & sandbox save dir checks
+    minified = "<div><p>" + ("a" * 900) + "</p><p>tail</p></div>"
+    wrapped = _wrap_for_line_reading(minified, is_html=True, max_line_chars=200)
+    wlines = wrapped.splitlines()
+    assert len(wlines) >= 6 and all(len(l) <= 200 for l in wlines), f"Wrap failed: {len(wlines)}"
+    assert "tail" in wrapped
+
+    with tempfile.TemporaryDirectory() as tmpd:
+        old_env = os.environ.get("MADOKA_GUEST_MEDIA_DIR")
+        os.environ["MADOKA_GUEST_MEDIA_DIR"] = tmpd
+        try:
+            d1 = _resolve_save_dir(None)
+            assert d1 == Path(tmpd) / "web"
+            d2 = _resolve_save_dir(tmpd)
+            assert d2 == d1
+            try:
+                _resolve_save_dir("/tmp/not-allowed-dir")
+                raise AssertionError("Should reject mismatched --media-dir")
+            except ValueError:
+                pass
+        finally:
+            if old_env is None:
+                os.environ.pop("MADOKA_GUEST_MEDIA_DIR", None)
+            else:
+                os.environ["MADOKA_GUEST_MEDIA_DIR"] = old_env
 
     print("WEBSCOPE_SELF_TEST_PASS")
     return 0
