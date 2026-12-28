@@ -2155,6 +2155,10 @@ impl AppConfig {
         self.scripts_dir.join("core/xhsscope")
     }
 
+    pub fn dyscope_bin(&self) -> PathBuf {
+        self.scripts_dir.join("core/dyscope")
+    }
+
     pub fn xscope_bin(&self) -> PathBuf {
         self.scripts_dir.join("core/xscope")
     }
@@ -2242,6 +2246,7 @@ impl AppConfig {
             biliscope_bin: self.biliscope_bin(),
             htmlscope_bin: self.htmlscope_bin(),
             xhsscope_bin: self.xhsscope_bin(),
+            dyscope_bin: self.dyscope_bin(),
             xscope_bin: self.xscope_bin(),
             linuxdoscope_bin: self.linuxdoscope_bin(),
             guest_skills_dir: None,

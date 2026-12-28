@@ -176,6 +176,13 @@ pub fn build_guest_scoped_settings(
         );
         allow.push(serde_json::Value::String(xhs_rule));
 
+        let dyscope_str = tools.dyscope_bin.to_string_lossy();
+        let dy_bin_re = escape_regex_literal(&dyscope_str);
+        let dy_rule = format!(
+            "command(regex:^{dy_bin_re} --media-dir {dir_re} (info|download){SAFE_GUEST_CMD_ARGS_RE})"
+        );
+        allow.push(serde_json::Value::String(dy_rule));
+
         let xscope_str = tools.xscope_bin.to_string_lossy();
         let x_bin_re = escape_regex_literal(&xscope_str);
         let x_rule = format!(

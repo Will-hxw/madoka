@@ -133,6 +133,17 @@ impl GuestPolicy {
                 cmd,
                 &format!(
                     "{} --media-dir {}",
+                    self.tools.dyscope_bin.to_string_lossy(),
+                    media_str
+                ),
+                &["info", "download"],
+            ) {
+                return true;
+            }
+            if matches_scoped_prefix(
+                cmd,
+                &format!(
+                    "{} --media-dir {}",
                     self.tools.xscope_bin.to_string_lossy(),
                     media_str
                 ),
@@ -326,6 +337,7 @@ mod tests {
             biliscope_bin: PathBuf::from("/opt/madoka/scripts/core/biliscope"),
             htmlscope_bin: PathBuf::from("/opt/madoka/scripts/core/htmlscope"),
             xhsscope_bin: PathBuf::from("/opt/madoka/scripts/core/xhsscope"),
+            dyscope_bin: PathBuf::from("/opt/madoka/scripts/core/dyscope"),
             xscope_bin: PathBuf::from("/opt/madoka/scripts/core/xscope"),
             linuxdoscope_bin: PathBuf::from("/opt/madoka/scripts/core/linuxdoscope"),
             guest_skills_dir: None,
@@ -380,6 +392,16 @@ mod tests {
             media.display()
         );
         assert!(policy.is_allowed_command(&ok_x_dl));
+        let ok_dy_info = format!(
+            "/opt/madoka/scripts/core/dyscope --media-dir {} info \"https://v.douyin.com/abc123/\"",
+            media.display()
+        );
+        assert!(policy.is_allowed_command(&ok_dy_info));
+        let ok_dy_dl = format!(
+            "/opt/madoka/scripts/core/dyscope --media-dir {} download \"https://v.douyin.com/abc123/\"",
+            media.display()
+        );
+        assert!(policy.is_allowed_command(&ok_dy_dl));
         assert!(!policy.is_allowed_command(&format!(
             "/opt/madoka/scripts/core/xscope --media-dir {} post \"hello\"",
             media.display()
